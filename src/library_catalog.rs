@@ -1006,6 +1006,7 @@ impl LibraryCatalog {
       reply["layout"] = json!("collection");
       reply["query_ref"] = json!(format!("library:{}", selection.view));
       reply["show_tabs"] = json!(selection.view == "all");
+      reply["kinds"] = json!(crate::library_sources::view_kinds(&selection.view));
       reply["filters"] = selection.filters.presented();
       if selection.view == "awards"
         && matches!(selection.filters.membership(), "favorites" | "followed")
