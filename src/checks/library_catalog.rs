@@ -638,3 +638,13 @@ fn awards_default_to_catalog_title_order_and_expose_following_filter() {
     .iter()
     .any(|option| option["value"] == "followed"));
 }
+
+#[test]
+fn a_library_link_opens_its_view_with_its_membership() {
+  let selection = Selection::read(&json!({"ref": library_link("albums", "favorites")})).unwrap();
+  assert_eq!(selection.view, "albums");
+  assert_eq!(selection.filters.membership, "favorites");
+  assert!(selection.cursor.is_none() && selection.generation.is_none(), "a link never goes stale");
+  let artists = Selection::read(&json!({"ref": library_link("artists", "followed")})).unwrap();
+  assert_eq!((artists.view.as_str(), artists.filters.membership.as_str()), ("artists", "followed"));
+}

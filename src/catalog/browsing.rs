@@ -285,14 +285,14 @@ impl CatalogService {
         "Library albums",
         "album",
         favorite_albums.iter().take(18).cloned().collect(),
-        None,
+        Some(crate::library_catalog::library_link("albums", "favorites")),
       ),
       shelf(
         "top_artists",
         "Your top artists",
         "artist",
         favorite_artists.iter().take(18).cloned().collect(),
-        None,
+        Some(crate::library_catalog::library_link("artists", "followed")),
       ),
     ];
     out.push(shelf(
