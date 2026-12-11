@@ -1,9 +1,11 @@
 import asyncio
+import base64
 import json
 from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch, AsyncMock
@@ -229,7 +231,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         form = {"codec": "flac", "sample_rate": 44100, "channels": 2, "bits": 16, "frames": len(pcm) // 4, "md5": ""}
         prefix, length = header(form)
         served = []
-        async def capture(job, timings, mark, info):
+        async def capture(job, timings, mark, info, deadline=None):
             served.append(job.available)
             if job.format is None:
                 job.format = {**form, "codec": "wav"}
@@ -250,6 +252,41 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("Decoded samples did not match the complete track length")
         self.companion.capture = capture
         return prefix, served
+
+    async def test_a_retry_that_decodes_other_audio_ends_instead_of_hanging(self):
+        """The real capture, with `cat` for FFmpeg: once the collector stops on a
+        difference, nothing reads FFmpeg's output, and feeding it must not wait."""
+        decoder = Path(self.temp.name) / "decoder"
+        decoder.write_text("#!/bin/sh\nexec cat\n")
+        decoder.chmod(0o755)
+        mib = 1 << 20
+        form = {"codec": "flac", "sample_rate": 44100, "channels": 2, "bits": 16, "frames": 4 * mib // 4, "md5": ""}
+        class Page:
+            def __init__(self):
+                self.sent, self.process = 0, SimpleNamespace(returncode=None)
+                self.reset_player, self.local = AsyncMock(), AsyncMock()
+            def value(self):
+                chunk = bytes(min(mib, 4 * mib - self.sent))
+                self.sent += len(chunk)
+                return {"data": base64.b64encode(chunk).decode(), "ended": not chunk,
+                        "error": "", "format": form, "queued": 0}
+            async def prepare_capture(self, track, quality, metadata=None):
+                return {"duration_ms": round(mib / 44.1), "available": True}, self.value()
+            async def evaluate(self, expression):
+                return json.dumps(self.value()) if "drain" in expression else "null"
+            async def close(self):
+                pass
+        self.companion.args.ffmpeg = str(decoder)
+        self.companion.browser = Page()
+        job = Job("7", 27, "differs", self.companion.cache / "differs.wav")
+        prefix, length = header(form)
+        job.format, job.size, job.header = {**form, "codec": "wav"}, len(prefix) + length, len(prefix)
+        job.path.write_bytes(prefix + bytes([1]) * 65536)
+        job.available = len(prefix) + 65536
+        with self.assertRaisesRegex(RuntimeError, "A retried capture decoded different audio"):
+            await asyncio.wait_for(
+                self.companion.capture(job, {}, lambda stage: None, {}, time.monotonic() + 180), 15)
+        self.assertEqual(job.path.read_bytes()[:job.available], prefix + bytes([1]) * 65536)
 
     def events(self):
         log = self.companion.directory / "playback.log"

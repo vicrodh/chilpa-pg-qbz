@@ -52,6 +52,21 @@ async def tail(stream, limit=4096):
     return kept.decode(errors="replace").strip()
 
 
+async def feed(process, collector, chunk):
+    """Hand FFmpeg compressed media. A collector that stops reading its output
+    would leave FFmpeg, and this write, waiting for ever: its error ends the
+    capture instead."""
+    process.stdin.write(chunk)
+    drain = asyncio.ensure_future(process.stdin.drain())
+    await asyncio.wait({drain, collector}, return_when=asyncio.FIRST_COMPLETED)
+    if not drain.done():
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+        collector.result()
+        raise RuntimeError("Decoded samples did not match the complete track length")
+    drain.result()
+
+
 @dataclass
 class Job:
     track: str
@@ -70,6 +85,7 @@ class Job:
     readers: int = 0
     available: int = 0
     header: int = 0
+    attempt: int = 0
     changed: asyncio.Condition = field(default_factory=asyncio.Condition)
     checksum: object = field(default_factory=hashlib.md5)
 
@@ -378,9 +394,10 @@ class Companion:
                     self.record({"event": "playback_start", "track": job.track, "elapsed_ms": timings})
         return position
 
-    async def capture(self, job, timings, mark, info):
+    async def capture(self, job, timings, mark, info, deadline):
         """One capture of the track by the official player, decoded into the job's file."""
         started = time.monotonic()
+        captured = False
         process = None
         collector = None
         errors = None
@@ -473,19 +490,25 @@ class Companion:
                             raise RuntimeError(
                                 "Track exceeds the compressed capture budget"
                             )
-                        process.stdin.write(chunk)
-                        await process.stdin.drain()
+                        await feed(process, collector, chunk)
                     if value["ended"]:
                         break
-                    if time.monotonic() - started > 180:
+                    if time.monotonic() > deadline:
                         raise RuntimeError(
                             "Track preparation exceeded three minutes"
                         )
                     if time.monotonic() - delivered > STALL_SECONDS:
                         raise RuntimeError("The player stopped delivering media")
                     await asyncio.sleep(0.002 if value["data"] else 0.04)
+                captured = True
             finally:
-                await self.browser.evaluate("window.__relay.stop()")
+                try:
+                    await self.browser.evaluate("window.__relay.stop()")
+                except Exception:
+                    # Only a capture that got its media says why stopping failed;
+                    # a failed one keeps its own error.
+                    if captured:
+                        raise
             if process is None:
                 raise RuntimeError("The player delivered no lossless audio")
             process.stdin.close()
@@ -535,11 +558,14 @@ class Companion:
         try:
             async with self.preparing:
                 mark("preparation_slot")
+                # The three minutes are the track's, whatever the attempts.
+                deadline = time.monotonic() + 180
                 for attempt in range(1, CAPTURE_ATTEMPTS + 1):
                     info = {"attempt": attempt}
                     attempts.append(info)
+                    job.attempt = attempt
                     try:
-                        await self.capture(job, timings, mark, info)
+                        await self.capture(job, timings, mark, info, deadline)
                         break
                     except (asyncio.CancelledError, BrowserSessionExpired):
                         raise
@@ -648,13 +674,23 @@ class Companion:
                 self.metrics["range_requests"] += 1
 
             async def available(position):
-                async with job.changed:
-                    await asyncio.wait_for(
-                        job.changed.wait_for(
-                            lambda: job.available > position or job.finished.is_set()
-                        ),
-                        40,
-                    )
+                # A capture taken again decodes from the start before it
+                # passes this reader: a new attempt gives the wait its time again.
+                attempt = job.attempt
+                while True:
+                    try:
+                        async with job.changed:
+                            await asyncio.wait_for(
+                                job.changed.wait_for(
+                                    lambda: job.available > position or job.finished.is_set()
+                                ),
+                                40,
+                            )
+                        break
+                    except asyncio.TimeoutError:
+                        if job.attempt == attempt or job.finished.is_set():
+                            raise
+                        attempt = job.attempt
                 if job.error or job.available <= position:
                     raise RuntimeError("Audio preparation ended before this range")
 
