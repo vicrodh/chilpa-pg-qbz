@@ -28,6 +28,9 @@ MAX_CACHE = 2 * 1024 * 1024 * 1024
 MAX_PCM = 1024 * 1024 * 1024
 MAX_JOBS = 2
 # A capture that fails is taken again, by a fresh page, into the same file.
+# Firefox stays open this long after the last preparation or warm: a track asked
+# for within it skips the browser's start and the app's load, seconds of waiting.
+IDLE_BROWSER_SECONDS = 120
 CAPTURE_ATTEMPTS = 3
 # Seconds without a byte from the player before a capture counts as stalled.
 STALL_SECONDS = 20
@@ -644,7 +647,7 @@ class Companion:
             self.idle_task = asyncio.create_task(self.close_idle_browser())
 
     async def close_idle_browser(self):
-        await asyncio.sleep(45)
+        await asyncio.sleep(IDLE_BROWSER_SECONDS)
         if any(not j.finished.is_set() for j in self.jobs.values()):
             return
         async with self.browser_lock:
@@ -767,7 +770,7 @@ class Companion:
 +<h1>QBZ</h1><h2>{status}</h2><p>Usa la pestaña de Qobuz para iniciar sesión. Si ya lo hiciste, pulsa Continuar.</p>
 +<form method="post"><button>Continuar</button></form><p>{html.escape(self.last_error)}</p>
 +<p>Copia este código en los ajustes del plugin QBZ:</p><input aria-label="Código de conexión" readonly value="{html.escape(code)}">
-+<p><small>Firefox prepara el audio; Chilpa lo reproduce. Este perfil pertenece a QBZ. El navegador se cierra tras 45 segundos sin preparar pistas y se abre sin ventana cuando vuelve a hacer falta.</small></p></html>""".replace(
++<p><small>Firefox prepara el audio; Chilpa lo reproduce. Este perfil pertenece a QBZ. El navegador se cierra tras dos minutos sin preparar pistas y se abre sin ventana cuando vuelve a hacer falta.</small></p></html>""".replace(
             "\n+", "\n"
         )
         return web.Response(
