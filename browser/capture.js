@@ -3,7 +3,7 @@
   const CHUNK = 1024 * 1024;
   const state = { id: '', queue: [], bytes: 0, total: 0, ended: false, error: '', head: 0, stats: null };
   // What the official player did to the captured buffer, for a capture that fails.
-  const fresh = () => ({ appends: 0, captured: 0, inits: 0, failed: [], aborts: 0, removes: 0, skipped: {} });
+  const fresh = () => ({ appends: 0, captured: 0, inits: 0, failed: [], aborts: 0, removes: 0, skipped: {}, unchecked: 0 });
   state.stats = fresh();
   function store() {
     const root = document.getElementById('root'), stack = [], seen = new Set();
@@ -23,6 +23,59 @@
     const selector = (window.__zbqMods || []).find(module => typeof module.getCurrentPlayqueueVersion === 'function');
     if (!selector) throw Error('Official queue version is unavailable');
     return JSON.stringify(selector.getCurrentPlayqueueVersion(store().getState()));
+  }
+  // Where an append sits on the track's timeline, from its boxes: an init segment
+  // (its timescale and default sample duration), or media with the decode time of
+  // its first fragment and the duration of all its samples. Null when the append
+  // is not whole boxes this can read.
+  function timing(bytes) {
+    try {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const walk = (start, end) => {
+        const found = [];
+        for (let at = start; at < end;) {
+          if (at + 8 > end) return null;
+          let size = view.getUint32(at), head = 8;
+          if (size === 1) { size = view.getUint32(at + 8) * 4294967296 + view.getUint32(at + 12); head = 16; }
+          else if (size === 0) size = end - at;
+          if (size < head || at + size > end) return null;
+          found.push([String.fromCharCode(bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]), at + head, at + size]);
+          at += size;
+        }
+        return found;
+      };
+      const child = (parent, kind) => (parent && walk(parent[1], parent[2]) || []).find(box => box[0] === kind);
+      const top = walk(0, bytes.length);
+      if (!top) return null;
+      const moov = top.find(box => box[0] === 'moov');
+      if (moov) {
+        const mdhd = child(child(child(moov, 'trak'), 'mdia'), 'mdhd'), trex = child(child(moov, 'mvex'), 'trex');
+        if (!mdhd) return null;
+        return {init: true, timescale: view.getUint32(mdhd[1] + (bytes[mdhd[1]] === 1 ? 20 : 12)),
+          duration: trex ? view.getUint32(trex[1] + 12) : 0};
+      }
+      let start = null, duration = 0;
+      for (const moof of top.filter(box => box[0] === 'moof')) {
+        for (const traf of walk(moof[1], moof[2]).filter(box => box[0] === 'traf')) {
+          let fallback = state.sampleDuration, decode = null;
+          for (const [kind, at] of walk(traf[1], traf[2])) {
+            const flags = view.getUint32(at) & 0xffffff;
+            if (kind === 'tfhd' && flags & 8) fallback = view.getUint32(at + 8 + (flags & 1 ? 8 : 0) + (flags & 2 ? 4 : 0));
+            else if (kind === 'tfdt') decode = bytes[at] === 1 ? view.getUint32(at + 4) * 4294967296 + view.getUint32(at + 8) : view.getUint32(at + 4);
+            else if (kind === 'trun') {
+              const count = view.getUint32(at + 4), first = at + 8 + (flags & 1 ? 4 : 0) + (flags & 4 ? 4 : 0);
+              const step = 4 * [0x100, 0x200, 0x400, 0x800].filter(bit => flags & bit).length;
+              if (flags & 0x100) for (let i = 0; i < count; i++) duration += view.getUint32(first + i * step);
+              else if (fallback) duration += count * fallback;
+              else return null;
+            }
+          }
+          if (decode === null) return null;
+          if (start === null) start = decode;
+        }
+      }
+      return start === null ? null : {start, duration};
+    } catch (error) { return null; }
   }
   const add = MediaSource.prototype.addSourceBuffer;
   MediaSource.prototype.addSourceBuffer = function(mime) {
@@ -46,12 +99,9 @@
       if (head.length === 8 && String.fromCharCode(head[4], head[5], head[6], head[7]) === 'ftyp') state.stats.inits++;
     }
     if (tracked) {
-      const why = this.__relayTrack !== state.id ? 'buffer' : current() !== state.id ? 'track'
-        : queueVersion() === state.previousQueue ? 'queue' : state.error ? 'error' : '';
+      const why = this.__relayTrack !== state.id ? 'buffer' : current() !== state.id ? 'track' : state.error ? 'error' : place(data);
       if (why) state.stats.skipped[why] = (state.stats.skipped[why] || 0) + 1;
-    }
-    if (state.id && this === state.buffer && this.__relayTrack === state.id &&
-        current() === state.id && queueVersion() !== state.previousQueue && !state.error) {
+      else {
       state.stats.captured++;
       if(!state.format){
         const bytes=data instanceof ArrayBuffer?new Uint8Array(data):new Uint8Array(data.buffer,data.byteOffset,data.byteLength);
@@ -67,9 +117,40 @@
           : new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
         state.queue.push(copy); state.bytes += copy.length; state.total += copy.length;
       }
+      }
     }
     return result;
   };
+  // Whether an append continues the capture, and if not why. The relay hands on
+  // bytes in the order they come, and the player may append again what it
+  // evicted, or out of order: the capture takes the init once, then media from
+  // decode time 0, each piece where the one before it ended. A piece already
+  // taken is left out; a gap ends the capture before any reader gets the
+  // audio after it. An append this cannot read is taken as before, on the
+  // official queue having changed since the capture began.
+  function place(data) {
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const found = timing(bytes);
+    if (!found) {
+      state.stats.unchecked++;
+      return queueVersion() === state.previousQueue ? 'queue' : '';
+    }
+    if (found.init) {
+      if (state.format) return 'init';
+      state.timescale = found.timescale; state.sampleDuration = found.duration;
+      return '';
+    }
+    if (!state.format) return 'start';
+    if (state.next === null) {
+      if (found.start !== 0) return 'start';
+    } else if (found.start + found.duration <= state.next) return 'repeat';
+    else if (found.start !== state.next) {
+      state.error = 'Media arrived out of order';
+      return 'order';
+    }
+    state.next = found.start + found.duration;
+    return '';
+  }
   const abort = SourceBuffer.prototype.abort;
   SourceBuffer.prototype.abort = function() {
     if (state.id && this === state.buffer) state.stats.aborts++;
@@ -146,10 +227,16 @@
     begin(id,quality=27) {
       state.previousQueue=queueVersion();
       state.id=String(id);state.queue=[];state.bytes=0;state.total=0;state.ended=false;state.error='';state.head=0;state.format=null;state.source=null;state.buffer=null;state.stats=fresh();
+      state.next=null;state.timescale=0;state.sampleDuration=0;
       window.__zbq.setMaxFormat(quality);
       window.__zbq.play([Number(id)],0,'track',String(id));
     },
-    stats() { return {...state.stats, total: state.total, ended: state.ended}; },
+    stats() {
+      const ranges=state.buffer?.buffered, held=[];
+      for(let i=0;i<(ranges?.length||0)&&i<8;i++)held.push([+ranges.start(i).toFixed(2),+ranges.end(i).toFixed(2)]);
+      return {...state.stats, total: state.total, ended: state.ended, next: state.next,
+        at: state.media ? +state.media.currentTime.toFixed(2) : null, buffered: held};
+    },
     drain() {
       let encoded='';
       const length=Math.min(state.bytes,CHUNK);
@@ -172,13 +259,23 @@
       // The stream's own length, not the page's duration: that one can stop short of the
       // closing segment, which then arrives after the buffer already reached it.
       const streamLength=state.format?state.format.frames/state.format.sample_rate:NaN;
-      const complete=Number.isFinite(streamLength)&&streamLength>0&&ranges?.length&&ranges.end(ranges.length-1)>=streamLength-.001;
+      // Read from the captured timeline where the boxes say it, else from the buffer.
+      const complete=state.timescale&&state.next!==null&&state.format?.sample_rate
+        ?state.next*state.format.sample_rate>=state.format.frames*state.timescale
+        :Number.isFinite(streamLength)&&streamLength>0&&ranges?.length&&ranges.end(ranges.length-1)>=streamLength-.001;
       if(!complete&&state.media&&ranges?.length&&!state.buffer.updating&&state.bytes<1024*1024){
-        const end=ranges.end(ranges.length-1);
-        if(end-state.media.currentTime>5){state.media.currentTime=Math.max(0,end-.5);}
+        // Ahead within the stretch that holds the play position: the last stretch
+        // can be media from elsewhere in the track, and jumping to it skips the gap.
+        const at=state.media.currentTime;
+        for(let i=0;i<ranges.length;i++)if(ranges.start(i)<=at+.1&&at<ranges.end(i)){
+          if(ranges.end(i)-at>5)state.media.currentTime=Math.max(0,ranges.end(i)-.5);
+          break;
+        }
       }
       return {data:encoded,queued:state.bytes,total:state.total,ended:(state.ended||complete)&&!state.bytes,error:state.error,format:state.format,progress:{cursor:state.media?.currentTime||0,buffered:ranges?.length?ranges.end(ranges.length-1):0,duration:Number.isFinite(duration)?duration:0}};
     },
-    stop() { window.__zbq?.pause();state.id='';state.queue=[];state.bytes=0;state.head=0; }
+    // Back to the start before pausing: the official player keeps its position, and
+    // a page loaded again for a retry of this track would start where this one ended.
+    stop() { window.__zbq?.seek(0);window.__zbq?.pause();state.id='';state.queue=[];state.bytes=0;state.head=0; }
   };
 })();

@@ -17,7 +17,7 @@ const context = {MediaSource, SourceBuffer, HTMLMediaElement, ArrayBuffer, Uint8
   btoa: value => Buffer.from(value, 'latin1').toString('base64'),
   document: {getElementById: () => root},
   window: {__zbqMods: [{getCurrentPlayqueueVersion: () => queueVersion}],
-    __zbq: {setMaxFormat() {}, play() {}, pause() {}}}};
+    __zbq: {setMaxFormat() {}, play() {}, pause() {}, seek() {}}}};
 vm.runInNewContext(fs.readFileSync(__dirname + '/../capture.js', 'utf8'), context);
 context.window.__relay.begin(42);
 const previous = new MediaSource().addSourceBuffer('audio/flac');
@@ -69,6 +69,98 @@ console.log('Capture batching preserves small append buffers byte for byte');
   assert.equal(Buffer.from(last.data, 'base64').length, 442);
   assert.equal(last.ended, true);
   console.log('A capture ends at the stream length, after the closing segment');
+}
+
+// Real boxes: an init with its timescale and default sample duration, and media
+// segments placed on the timeline by their fragment's decode time.
+const u32 = value => [value >>> 24 & 255, value >>> 16 & 255, value >>> 8 & 255, value & 255];
+const box = (kind, ...parts) => {
+  const body = parts.flatMap(part => Array.from(part));
+  return Uint8Array.from([...u32(8 + body.length), ...Buffer.from(kind, 'latin1'), ...body]);
+};
+const FRAMES = 4 * 4608 * 3 + 1000;
+function initSegment() {
+  const streaminfo = new Uint8Array(34), info = new DataView(streaminfo.buffer);
+  info.setUint32(10, (44100 << 12) | (1 << 9) | (15 << 4));
+  info.setUint32(14, FRAMES);
+  const mdhd = box('mdhd', u32(0), u32(0), u32(0), u32(44100), u32(0), u32(0));
+  const trex = box('trex', u32(0), u32(1), u32(1), u32(4608), u32(0), u32(0));
+  return Uint8Array.from([
+    ...box('ftyp', Buffer.from('iso6')),
+    ...box('moov', box('trak', box('mdia', mdhd), box('dfLa', u32(0), [0x80, 0, 0, 34], streaminfo)), box('mvex', trex))]);
+}
+function segment(start, samples, fill, durations) {
+  const trun = durations
+    ? box('trun', u32(0x301), u32(durations.length), u32(0), ...durations.map(d => [...u32(d), ...u32(8)]))
+    : box('trun', u32(0x001), u32(samples), u32(0));
+  const tfdt = box('tfdt', [1, 0, 0, 0], u32(Math.floor(start / 4294967296)), u32(start >>> 0));
+  return Uint8Array.from([...box('styp', Buffer.from('msdh')),
+    ...box('moof', box('traf', box('tfhd', u32(0), u32(1)), tfdt, trun)), ...box('mdat', new Uint8Array(64).fill(fill))]);
+}
+function capture(sameQueue) {
+  context.window.__relay.begin(42);
+  if (!sameQueue) queueVersion++;
+  const source = new MediaSource();
+  const sink = source.addSourceBuffer('audio/flac');
+  return {source, sink};
+}
+function drained() {
+  const parts = [];
+  for (let value = context.window.__relay.drain(); ; value = context.window.__relay.drain()) {
+    parts.push(Buffer.from(value.data, 'base64'));
+    if (!value.queued) return {bytes: Buffer.concat(parts), value};
+  }
+}
+
+{
+  // A retry plays the same track again, and the official queue keeps its version:
+  // the capture follows the stream's timeline instead, from decode time 0.
+  const {sink} = capture(true);
+  const init = initSegment(), pieces = [0, 1, 2].map(n => segment(n * 4 * 4608, 4, n));
+  sink.appendBuffer(init);
+  sink.appendBuffer(segment(4 * 4608, 4, 9));
+  for (const piece of pieces) sink.appendBuffer(piece);
+  const {bytes, value} = drained();
+  assert.deepEqual(bytes, Buffer.concat([init, ...pieces]), 'the init, then the media from decode time 0');
+  assert.equal(value.format.frames, FRAMES);
+  assert.equal(value.ended, false, 'the last 1000 frames are still to come');
+  const last = segment(3 * 4 * 4608, 0, 7, [1000]);
+  sink.appendBuffer(last);
+  const end = drained();
+  assert.deepEqual(end.bytes, Buffer.from(last));
+  assert.equal(end.value.ended, true, 'ended at the stream length, by the captured timeline');
+  assert.equal(context.window.__relay.stats().skipped.start, 1);
+  console.log('A retry of the same track is captured from its timeline, not the queue version');
+}
+
+{
+  // The player appends again what it evicted: the copy already taken is left out.
+  const {sink} = capture(false);
+  const init = initSegment(), pieces = [0, 1, 2].map(n => segment(n * 4 * 4608, 4, n));
+  sink.appendBuffer(init);
+  sink.appendBuffer(pieces[0]); sink.appendBuffer(pieces[1]);
+  sink.appendBuffer(pieces[0]); sink.appendBuffer(init);
+  sink.appendBuffer(pieces[2]);
+  const {bytes, value} = drained();
+  assert.deepEqual(bytes, Buffer.concat([init, ...pieces]));
+  assert.equal(value.error, '');
+  const stats = context.window.__relay.stats();
+  assert.equal(stats.skipped.repeat, 1); assert.equal(stats.skipped.init, 1);
+  console.log('Media appended again is left out of the capture');
+}
+
+{
+  // A gap ends the capture before the bytes after it reach a decoder.
+  const {sink} = capture(false);
+  const init = initSegment(), pieces = [0, 1, 2].map(n => segment(n * 4 * 4608, 4, n));
+  sink.appendBuffer(init);
+  sink.appendBuffer(pieces[0]);
+  sink.appendBuffer(pieces[2]);
+  sink.appendBuffer(pieces[1]);
+  const {bytes, value} = drained();
+  assert.deepEqual(bytes, Buffer.concat([init, pieces[0]]));
+  assert.equal(value.error, 'Media arrived out of order');
+  console.log('Media out of order ends the capture before it is handed on');
 }
 
 const stored = new Map();
