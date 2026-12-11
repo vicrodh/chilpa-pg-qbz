@@ -46,6 +46,31 @@ activeSource.endOfStream();
 assert.equal(context.window.__relay.drain().ended, true);
 console.log('Capture batching preserves small append buffers byte for byte');
 
+{
+  // The page's duration can stop short of the audio: the last segment, a few hundred bytes of
+  // closing silence, comes after the buffer already reaches it. The end is the stream's own length.
+  context.window.__relay.begin(42);
+  queueVersion++;
+  const source = new MediaSource();
+  source.duration = 351;
+  const tail = source.addSourceBuffer('audio/flac');
+  const init = new Uint8Array(64), view = new DataView(init.buffer);
+  init.set([100, 102, 76, 97], 8);
+  view.setUint32(30, (44100 << 12) | (1 << 9) | (15 << 4));
+  view.setUint32(34, 15512616);
+  tail.appendBuffer(init);
+  tail.buffered = {length: 1, end: () => 351.09};
+  const before = context.window.__relay.drain();
+  assert.equal(before.queued, 0);
+  assert.equal(before.ended, false, 'the buffer reached the page duration, not the stream length');
+  tail.appendBuffer(new Uint8Array(442).fill(7));
+  tail.buffered = {length: 1, end: () => 351.76};
+  const last = context.window.__relay.drain();
+  assert.equal(Buffer.from(last.data, 'base64').length, 442);
+  assert.equal(last.ended, true);
+  console.log('A capture ends at the stream length, after the closing segment');
+}
+
 const stored = new Map();
 context.localStorage = {setItem: (key, value) => stored.set(key, value), getItem: key => stored.get(key)};
 context.window.__zbqMods = [{STORAGE_USER_KEY: 'localuser'}];

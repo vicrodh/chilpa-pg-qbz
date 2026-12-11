@@ -140,7 +140,10 @@
         }
       }
       const duration=state.source?.duration, ranges=state.buffer?.buffered;
-      const complete=Number.isFinite(duration)&&duration>0&&ranges?.length&&ranges.end(ranges.length-1)>=duration-.001;
+      // The stream's own length, not the page's duration: that one can stop short of the
+      // closing segment, which then arrives after the buffer already reached it.
+      const streamLength=state.format?state.format.frames/state.format.sample_rate:NaN;
+      const complete=Number.isFinite(streamLength)&&streamLength>0&&ranges?.length&&ranges.end(ranges.length-1)>=streamLength-.001;
       if(!complete&&state.media&&ranges?.length&&!state.buffer.updating&&state.bytes<1024*1024){
         const end=ranges.end(ranges.length-1);
         if(end-state.media.currentTime>5){state.media.currentTime=Math.max(0,end-.5);}
