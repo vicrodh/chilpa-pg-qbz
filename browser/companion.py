@@ -281,16 +281,22 @@ class Companion:
         quality = body.get("quality", 27)
         if not track.isdigit() or len(track) > 20 or quality not in (6, 7, 27):
             return web.json_response({"error": "Invalid track or quality"}, status=400)
-        identity = await self.account()
-        entitlement = identity["session"].get("entitlements", {})
-        if not (
-            entitlement.get("lossless_streaming") or entitlement.get("hires_streaming")
-        ):
-            return web.json_response(
-                {"error": "A lossless streaming subscription is required"}, status=403
-            )
         key = (track, quality)
         job = self.jobs.get(key)
+        # A track already prepared was checked against the account when it was
+        # asked for. Checking again would start a browser closed meanwhile, and
+        # Chilpa asks again at the track's turn when opening it ahead timed out.
+        # After signing out, the account is asked again.
+        signed_in = not self.setup or self.setup.phase == "ready"
+        if not (signed_in and job and job.finished.is_set() and not job.error):
+            identity = await self.account()
+            entitlement = identity["session"].get("entitlements", {})
+            if not (
+                entitlement.get("lossless_streaming") or entitlement.get("hires_streaming")
+            ):
+                return web.json_response(
+                    {"error": "A lossless streaming subscription is required"}, status=403
+                )
         if job and job.error:
             self.jobs.pop(key)
             self.tickets.pop(job.ticket, None)

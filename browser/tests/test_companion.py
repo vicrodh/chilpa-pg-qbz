@@ -205,6 +205,37 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["format"], {"codec": "wav"})
         self.assertTrue(result["url"].endswith("/audio/pending"))
 
+    async def test_a_track_already_prepared_is_handed_over_without_the_browser(self):
+        # Chilpa opens a track again at its turn when opening it ahead timed out.
+        # The audio is already here; checking the account would start Firefox,
+        # closed meanwhile, and leave seconds of silence between two tracks.
+        job = Job("42", 27, "ready", self.companion.cache / "ready.wav")
+        job.format = {"codec": "wav", "sample_rate": 44100}
+        job.first.set()
+        job.finished.set()
+        self.companion.jobs[("42", 27)] = job
+        self.companion.tickets["ready"] = job
+        self.companion.account = AsyncMock(side_effect=AssertionError("the browser was asked"))
+        response = await self.companion.resolve({"track": "42", "quality": 27})
+        self.assertEqual(response.status, 200)
+        self.assertTrue(json.loads(response.text)["url"].endswith("/audio/ready"))
+        self.companion.account.assert_not_awaited()
+        self.companion.setup = SimpleNamespace(phase="login", cancel=AsyncMock(), settled=AsyncMock())
+        self.companion.account = AsyncMock(return_value={"session": {"entitlements": {}}})
+        response = await self.companion.resolve({"track": "42", "quality": 27})
+        self.assertEqual(response.status, 403, "after signing out the account is asked again")
+
+    async def test_a_track_whose_preparation_failed_checks_the_account_again(self):
+        job = Job("42", 27, "failed", self.companion.cache / "failed.wav")
+        job.error, job.error_code = "Capture failed", "capture_failed"
+        job.first.set()
+        job.finished.set()
+        self.companion.jobs[("42", 27)] = job
+        self.companion.account = AsyncMock(return_value={"session": {"entitlements": {}}})
+        response = await self.companion.resolve({"track": "42", "quality": 27})
+        self.assertEqual(response.status, 403)
+        self.companion.account.assert_awaited_once()
+
     async def test_catalog_metadata_is_bound_to_the_requested_track(self):
         self.companion.account = AsyncMock(return_value={"session": {"entitlements": {"lossless_streaming": True}}})
         async def prepared(job):
