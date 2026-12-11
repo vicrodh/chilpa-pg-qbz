@@ -9,11 +9,17 @@ class MediaSource {
   addSourceBuffer() { return new SourceBuffer(); }
   endOfStream() {}
 }
-class HTMLMediaElement {}
+class HTMLMediaElement {
+  constructor() { this.currentTime = 0; this.source = ''; }
+  get src() { return this.source; }
+  set src(value) { this.source = value; }
+}
+let blobs = 0;
+const URL = {createObjectURL: () => 'blob:relay-' + (++blobs)};
 const store = {getState: () => ({player: {currentTrack: {id: 42}}}), dispatch() {}};
 const root = {__reactFiberMock: {memoizedProps: {store}}};
 let queueVersion = 0;
-const context = {MediaSource, SourceBuffer, HTMLMediaElement, ArrayBuffer, Uint8Array, DataView,
+const context = {MediaSource, SourceBuffer, HTMLMediaElement, URL, ArrayBuffer, Uint8Array, DataView,
   btoa: value => Buffer.from(value, 'latin1').toString('base64'),
   document: {getElementById: () => root},
   window: {__zbqMods: [{getCurrentPlayqueueVersion: () => queueVersion}],
@@ -193,6 +199,18 @@ function drained() {
   delete sink.buffered;
   assert.equal(context.window.__relay.drain().queued, 0);
   console.log('Stopping and stats survive a throwing seek and a detached buffer');
+}
+
+{
+  // A page loaded again may never call play(): the element comes from where the
+  // media source is attached, so the capture can still move its position.
+  context.window.__relay.begin(42);
+  const source = new MediaSource(), element = new HTMLMediaElement();
+  element.src = context.URL.createObjectURL(source);
+  element.currentTime = 12.5;
+  source.addSourceBuffer('audio/flac');
+  assert.equal(context.window.__relay.stats().at, 12.5);
+  console.log('The media element is known from its source, without play()');
 }
 
 const stored = new Map();

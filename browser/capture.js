@@ -84,12 +84,32 @@
       return init ? {...init, media} : media;
     } catch (error) { return null; }
   }
+  // The element a media source is attached to: the nudge in drain() moves its
+  // position, and a page loaded again may never call play() on it.
+  const attached = new Map();
+  if (typeof URL !== 'undefined' && URL.createObjectURL) {
+    const create = URL.createObjectURL;
+    URL.createObjectURL = function(object) {
+      const url = create.apply(this, arguments);
+      if (object instanceof MediaSource) object.__relayUrl = url;
+      return url;
+    };
+  }
+  for (const [name, attach] of [['src', (element, value) => { if (typeof value === 'string' && value.startsWith('blob:')) attached.set(value, element); }],
+                                ['srcObject', (element, value) => { if (value instanceof MediaSource) value.__relayElement = element; }]]) {
+    const property = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, name);
+    if (property?.set) Object.defineProperty(HTMLMediaElement.prototype, name, {...property,
+      set(value) { attach(this, value); return property.set.call(this, value); }});
+  }
   const add = MediaSource.prototype.addSourceBuffer;
   MediaSource.prototype.addSourceBuffer = function(mime) {
     const buffer = add.apply(this, arguments);
     if (/^audio\//i.test(mime) && state.id) {
       buffer.__relayTrack = state.id; this.__relayTrack = state.id;
       state.source=this;state.buffer=buffer;
+      const element = this.__relayElement || attached.get(this.__relayUrl);
+      attached.delete(this.__relayUrl);
+      if (element) state.media = element;
     }
     return buffer;
   };
