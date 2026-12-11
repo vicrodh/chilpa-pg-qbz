@@ -27,6 +27,29 @@ MAX_TRACK = 480 * 1024 * 1024
 MAX_CACHE = 2 * 1024 * 1024 * 1024
 MAX_PCM = 1024 * 1024 * 1024
 MAX_JOBS = 2
+# A capture that fails is taken again, by a fresh page, into the same file.
+CAPTURE_ATTEMPTS = 3
+# Seconds without a byte from the player before a capture counts as stalled.
+STALL_SECONDS = 20
+PLAYBACK_LOG_LIMIT = 256 * 1024
+# Failures a second capture of the same track cannot change.
+FINAL_CAPTURE_ERRORS = {
+    "The browser returned an incomplete preview",
+    "Track exceeds the 1 GiB PCM cache limit",
+    "Track exceeds the compressed capture budget",
+    "A retried capture decoded different audio",
+    "A retried capture delivered another stream",
+    "This track is not available for full streaming",
+    "Track duration is unavailable",
+}
+
+
+async def tail(stream, limit=4096):
+    """The last bytes a process wrote to a pipe, read to its end so it never blocks."""
+    kept = b""
+    while chunk := await stream.read(4096):
+        kept = (kept + chunk)[-limit:]
+    return kept.decode(errors="replace").strip()
 
 
 @dataclass
@@ -46,6 +69,7 @@ class Job:
     size: int = 0
     readers: int = 0
     available: int = 0
+    header: int = 0
     changed: asyncio.Condition = field(default_factory=asyncio.Condition)
     checksum: object = field(default_factory=hashlib.md5)
 
@@ -305,178 +329,251 @@ class Companion:
             }
         )
 
-    async def collect_pcm(self, job, process, started, timings):
-        first_chunk = True
-        with job.path.open("ab", buffering=0) as output:
+    def record(self, event):
+        """One line per preparation event: on stderr, and in a small log beside the
+        profile that outlives the process and needs no access to its output."""
+        line = json.dumps(event)
+        print(line, file=sys.stderr, flush=True)
+        try:
+            log = self.directory / "playback.log"
+            if log.exists() and log.stat().st_size > PLAYBACK_LOG_LIMIT:
+                log.replace(self.directory / "playback.previous.log")
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            with log.open("a") as output:
+                output.write(stamp + " " + line + "\n")
+        except OSError:
+            pass
+
+    async def collect_pcm(self, job, process, timings, info, served):
+        """Write decoded PCM after the header. Bytes below `served` came from an
+        earlier attempt and a reader may already hold them: this attempt must
+        decode exactly those bytes there, and only what follows is written."""
+        position = job.header
+        with job.path.open("r+b", buffering=0) as output:
+            output.seek(position)
             while True:
                 chunk = await process.stdout.read(65536)
                 if not chunk:
                     break
-                if job.available + len(chunk) > job.size:
+                if position + len(chunk) > job.size:
                     raise RuntimeError(
                         "Decoded audio exceeded the declared frame count"
                     )
-                output.write(chunk)
                 job.checksum.update(chunk)
-                async with job.changed:
-                    job.available += len(chunk)
-                    job.changed.notify_all()
-                if first_chunk:
-                    first_chunk = False
-                    timings["first_pcm"] = round((time.monotonic() - started) * 1000)
+                held = max(0, min(len(chunk), served - position))
+                if held and output.read(held) != chunk[:held]:
+                    raise RuntimeError("A retried capture decoded different audio")
+                if held < len(chunk):
+                    output.write(chunk[held:])
+                position += len(chunk)
+                info["decoded"] = position
+                if position > job.available:
+                    async with job.changed:
+                        job.available = position
+                        job.changed.notify_all()
+                if "first_pcm" not in timings:
+                    timings["first_pcm"] = round((time.monotonic() - job.created) * 1000)
                     if len(self.metrics["startup"]) < 16:
                         self.metrics["startup"].append(dict(timings))
-                    print(json.dumps({"event": "playback_start", "elapsed_ms": timings}),
-                          file=sys.stderr, flush=True)
+                    self.record({"event": "playback_start", "track": job.track, "elapsed_ms": timings})
+        return position
 
-    async def prepare(self, job):
+    async def capture(self, job, timings, mark, info):
+        """One capture of the track by the official player, decoded into the job's file."""
         started = time.monotonic()
         process = None
         collector = None
+        errors = None
+        served = job.available
+        try:
+            await self.start_browser()
+            mark("browser")
+            if self.player_dirty or self.last_track == job.track:
+                await self.browser.reset_player()
+            self.player_dirty = True
+            await self.browser.local()
+            mark("local_player")
+            self.metrics["catalog_metadata" if job.metadata is not None else "browser_metadata"] += 1
+            metadata, first_media = await self.browser.prepare_capture(job.track, job.quality, metadata=job.metadata)
+            mark("metadata_and_media")
+            job.checksum = hashlib.md5()
+            info["compressed"] = 0
+            delivered = time.monotonic()
+            try:
+                while True:
+                    value = first_media
+                    first_media = None
+                    if value is None:
+                        value = json.loads(await self.browser.evaluate(
+                            "JSON.stringify(window.__relay.drain())"))
+                    if value["error"]:
+                        raise RuntimeError(
+                            "Firefox capture exceeded its transfer budget"
+                        )
+                    if value.get("format") and process is None:
+                        original = value["format"]
+                        prefix, length = wave_header(original)
+                        if len(prefix) + length > MAX_PCM:
+                            raise RuntimeError(
+                                "Track exceeds the 1 GiB PCM cache limit"
+                            )
+                        if (
+                            abs(
+                                original["frames"] / original["sample_rate"]
+                                - metadata["duration_ms"] / 1000
+                            )
+                            > 2
+                        ):
+                            raise RuntimeError(
+                                "The browser returned an incomplete preview"
+                            )
+                        if job.format is None:
+                            job.format = {**original, "codec": "wav"}
+                            job.size = len(prefix) + length
+                            job.header = len(prefix)
+                            job.path.write_bytes(prefix)
+                            job.available = len(prefix)
+                            served = job.available
+                        elif {**original, "codec": "wav"} != job.format:
+                            raise RuntimeError("A retried capture delivered another stream")
+                        kind = "s16le" if original["bits"] == 16 else "s24le"
+                        process = await asyncio.create_subprocess_exec(
+                            self.args.ffmpeg,
+                            "-v",
+                            "error",
+                            "-xerror",
+                            "-i",
+                            "pipe:0",
+                            "-map",
+                            "0:a:0",
+                            "-c:a",
+                            "pcm_" + kind,
+                            "-f",
+                            kind,
+                            "pipe:1",
+                            env=external_environment(),
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        errors = asyncio.create_task(tail(process.stderr))
+                        collector = asyncio.create_task(
+                            self.collect_pcm(job, process, timings, info, served)
+                        )
+                        job.first.set()
+                    if value["data"]:
+                        if process is None:
+                            raise RuntimeError(
+                                "Media arrived without its FLAC stream information"
+                            )
+                        chunk = base64.b64decode(value["data"], validate=True)
+                        info["compressed"] += len(chunk)
+                        delivered = time.monotonic()
+                        if info["compressed"] > MAX_TRACK:
+                            raise RuntimeError(
+                                "Track exceeds the compressed capture budget"
+                            )
+                        process.stdin.write(chunk)
+                        await process.stdin.drain()
+                    if value["ended"]:
+                        break
+                    if time.monotonic() - started > 180:
+                        raise RuntimeError(
+                            "Track preparation exceeded three minutes"
+                        )
+                    if time.monotonic() - delivered > STALL_SECONDS:
+                        raise RuntimeError("The player stopped delivering media")
+                    await asyncio.sleep(0.002 if value["data"] else 0.04)
+            finally:
+                await self.browser.evaluate("window.__relay.stop()")
+            if process is None:
+                raise RuntimeError("The player delivered no lossless audio")
+            process.stdin.close()
+            decoded = await asyncio.wait_for(collector, 15)
+            info["ffmpeg_exit"] = await asyncio.wait_for(process.wait(), 5)
+            if info["ffmpeg_exit"] or decoded != job.size:
+                raise RuntimeError(
+                    "Decoded samples did not match the complete track length"
+                )
+            expected = job.format.get("md5", "")
+            if (
+                expected
+                and expected != "0" * 32
+                and job.checksum.hexdigest() != expected
+            ):
+                raise RuntimeError(
+                    "Decoded PCM did not match the FLAC source checksum"
+                )
+        except Exception:
+            if self.browser and self.browser.process.returncode is None:
+                try:
+                    async with asyncio.timeout(2):
+                        info["page"] = json.loads(await self.browser.evaluate(
+                            "JSON.stringify(window.__relay?.stats?.() ?? null)"))
+                except Exception:
+                    pass
+            raise
+        finally:
+            info["seconds"] = round(time.monotonic() - started, 2)
+            if process and process.returncode is None:
+                process.kill()
+                await process.wait()
+            if collector and not collector.done():
+                collector.cancel()
+                await asyncio.gather(collector, return_exceptions=True)
+            if errors:
+                try:
+                    info["ffmpeg"] = (await asyncio.wait_for(errors, 2))[-1000:]
+                except (asyncio.TimeoutError, Exception):
+                    errors.cancel()
+
+    async def prepare(self, job):
         timings = {}
         def mark(stage):
-            timings[stage] = round((time.monotonic() - started) * 1000)
+            timings.setdefault(stage, round((time.monotonic() - job.created) * 1000))
+        attempts = []
         try:
             async with self.preparing:
                 mark("preparation_slot")
-                await self.start_browser()
-                mark("browser")
-                if self.player_dirty or self.last_track == job.track:
-                    await self.browser.reset_player()
-                self.player_dirty = True
-                await self.browser.local()
-                mark("local_player")
-                self.metrics["catalog_metadata" if job.metadata is not None else "browser_metadata"] += 1
-                metadata, first_media = await self.browser.prepare_capture(job.track, job.quality, metadata=job.metadata)
-                mark("metadata_and_media")
-                compressed = 0
-                try:
-                    while True:
-                        value = first_media
-                        first_media = None
-                        if value is None:
-                            value = json.loads(await self.browser.evaluate(
-                                "JSON.stringify(window.__relay.drain())"))
-                        if value["error"]:
-                            raise RuntimeError(
-                                "Firefox capture exceeded its transfer budget"
-                            )
-                        if value.get("format") and process is None:
-                            original = value["format"]
-                            prefix, length = wave_header(original)
-                            if len(prefix) + length > MAX_PCM:
-                                raise RuntimeError(
-                                    "Track exceeds the 1 GiB PCM cache limit"
-                                )
-                            if (
-                                abs(
-                                    original["frames"] / original["sample_rate"]
-                                    - metadata["duration_ms"] / 1000
-                                )
-                                > 2
-                            ):
-                                raise RuntimeError(
-                                    "The browser returned an incomplete preview"
-                                )
-                            job.format = {**original, "codec": "wav"}
-                            job.size = len(prefix) + length
-                            job.path.write_bytes(prefix)
-                            job.available = len(prefix)
-                            kind = "s16le" if original["bits"] == 16 else "s24le"
-                            process = await asyncio.create_subprocess_exec(
-                                self.args.ffmpeg,
-                                "-v",
-                                "error",
-                                "-xerror",
-                                "-i",
-                                "pipe:0",
-                                "-map",
-                                "0:a:0",
-                                "-c:a",
-                                "pcm_" + kind,
-                                "-f",
-                                kind,
-                                "pipe:1",
-                                env=external_environment(),
-                                stdin=asyncio.subprocess.PIPE,
-                                stdout=asyncio.subprocess.PIPE,
-                                stderr=asyncio.subprocess.DEVNULL,
-                            )
-                            collector = asyncio.create_task(
-                                self.collect_pcm(job, process, started, timings)
-                            )
-                            job.first.set()
-                        if value["data"]:
-                            if process is None:
-                                raise RuntimeError(
-                                    "Media arrived without its FLAC stream information"
-                                )
-                            chunk = base64.b64decode(value["data"], validate=True)
-                            compressed += len(chunk)
-                            if compressed > MAX_TRACK:
-                                raise RuntimeError(
-                                    "Track exceeds the compressed capture budget"
-                                )
-                            process.stdin.write(chunk)
-                            await process.stdin.drain()
-                        if value["ended"]:
-                            break
-                        if time.monotonic() - started > 180:
-                            raise RuntimeError(
-                                "Track preparation exceeded three minutes"
-                            )
-                        await asyncio.sleep(0.002 if value["data"] else 0.04)
-                finally:
-                    await self.browser.evaluate("window.__relay.stop()")
-                if process is None:
-                    raise RuntimeError("The player delivered no lossless audio")
-                process.stdin.close()
-                await asyncio.wait_for(collector, 15)
-                if (
-                    await asyncio.wait_for(process.wait(), 5)
-                    or job.available != job.size
-                ):
-                    raise RuntimeError(
-                        "Decoded samples did not match the complete track length"
-                    )
-                expected = job.format.get("md5", "")
-                if (
-                    expected
-                    and expected != "0" * 32
-                    and job.checksum.hexdigest() != expected
-                ):
-                    raise RuntimeError(
-                        "Decoded PCM did not match the FLAC source checksum"
-                    )
+                for attempt in range(1, CAPTURE_ATTEMPTS + 1):
+                    info = {"attempt": attempt}
+                    attempts.append(info)
+                    try:
+                        await self.capture(job, timings, mark, info)
+                        break
+                    except (asyncio.CancelledError, BrowserSessionExpired):
+                        raise
+                    except Exception as error:
+                        info["error"] = str(error)
+                        info["type"] = type(error).__name__
+                        retry = attempt < CAPTURE_ATTEMPTS and str(error) not in FINAL_CAPTURE_ERRORS
+                        self.record({"event": "capture_failed", "track": job.track, "quality": job.quality,
+                                     "served": job.available, "size": job.size, "retry": retry, **info})
+                        if not retry:
+                            raise
                 self.player_dirty = False
                 self.last_track = job.track
                 self.metrics["prepared"] += 1
                 self.metrics["bytes"] += job.size
                 self.last_error = ""
                 self.last_error_code = ""
-                print(
-                    json.dumps(
-                        {
-                            "event": "track_ready",
-                            "seconds": round(time.monotonic() - started, 2),
-                            "bytes": job.size,
-                            "format": job.format or {"codec": "wav"},
-                        }
-                    ),
-                    file=sys.stderr, flush=True,
+                self.record(
+                    {
+                        "event": "track_ready",
+                        "track": job.track,
+                        "seconds": round(time.monotonic() - job.created, 2),
+                        "attempts": len(attempts),
+                        "bytes": job.size,
+                        "format": job.format or {"codec": "wav"},
+                    }
                 )
         except asyncio.CancelledError:
             job.error = "Preparation cancelled"
+            self.record({"event": "preparation_cancelled", "track": job.track, "served": job.available, "size": job.size})
             raise
         except Exception as error:
             if isinstance(error, BrowserPageOperationError) and len(self.metrics["page_errors"]) < 8:
                 self.metrics["page_errors"].append({"operation": error.operation, "terms": error.terms})
-            print(
-                json.dumps(
-                    {"event": "preparation_failed", "type": type(error).__name__}
-                ),
-                file=sys.stderr, flush=True,
-            )
             if isinstance(error, BrowserSessionExpired):
                 self.session = None
                 if self.setup:
@@ -493,17 +590,16 @@ class Companion:
                     "Firefox page operation failed": "browser_page_operation",
                     "Media arrived without its FLAC stream information": "missing_stream_info",
                     "The browser returned an incomplete preview": "track_stream_mismatch",
+                    "The player stopped delivering media": "capture_stalled",
+                    "A retried capture decoded different audio": "retry_mismatch",
+                    "A retried capture delivered another stream": "retry_mismatch",
                 }.get(str(error), "preparation_failed")
                 job.error = "Firefox could not prepare this track. Retry playback or reconnect in Qobuz settings."
+            self.record({"event": "preparation_failed", "track": job.track, "type": type(error).__name__,
+                         "code": job.error_code, "attempts": len(attempts)})
             self.last_error = job.error
             self.last_error_code = job.error_code
         finally:
-            if process and process.returncode is None:
-                process.kill()
-                await process.wait()
-            if collector and not collector.done():
-                collector.cancel()
-                await asyncio.gather(collector, return_exceptions=True)
             job.first.set()
             job.finished.set()
             async with job.changed:

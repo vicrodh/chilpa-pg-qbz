@@ -1,7 +1,10 @@
 (() => {
   const LIMIT = 32 * 1024 * 1024;
   const CHUNK = 1024 * 1024;
-  const state = { id: '', queue: [], bytes: 0, total: 0, ended: false, error: '', head: 0 };
+  const state = { id: '', queue: [], bytes: 0, total: 0, ended: false, error: '', head: 0, stats: null };
+  // What the official player did to the captured buffer, for a capture that fails.
+  const fresh = () => ({ appends: 0, captured: 0, inits: 0, failed: [], aborts: 0, removes: 0, skipped: {} });
+  state.stats = fresh();
   function store() {
     const root = document.getElementById('root'), stack = [], seen = new Set();
     if (!root) return null;
@@ -32,9 +35,24 @@
   };
   const append = SourceBuffer.prototype.appendBuffer;
   SourceBuffer.prototype.appendBuffer = function(data) {
-    const result = append.apply(this, arguments);
+    const tracked = state.id && this === state.buffer;
+    let result;
+    try { result = append.apply(this, arguments); }
+    catch (error) { if (tracked && state.stats.failed.length < 8) state.stats.failed.push(String(error?.name)); throw error; }
+    if (tracked) {
+      state.stats.appends++;
+      const head = data instanceof ArrayBuffer ? new Uint8Array(data, 0, Math.min(8, data.byteLength))
+        : new Uint8Array(data.buffer, data.byteOffset, Math.min(8, data.byteLength));
+      if (head.length === 8 && String.fromCharCode(head[4], head[5], head[6], head[7]) === 'ftyp') state.stats.inits++;
+    }
+    if (tracked) {
+      const why = this.__relayTrack !== state.id ? 'buffer' : current() !== state.id ? 'track'
+        : queueVersion() === state.previousQueue ? 'queue' : state.error ? 'error' : '';
+      if (why) state.stats.skipped[why] = (state.stats.skipped[why] || 0) + 1;
+    }
     if (state.id && this === state.buffer && this.__relayTrack === state.id &&
         current() === state.id && queueVersion() !== state.previousQueue && !state.error) {
+      state.stats.captured++;
       if(!state.format){
         const bytes=data instanceof ArrayBuffer?new Uint8Array(data):new Uint8Array(data.buffer,data.byteOffset,data.byteLength);
         for(let i=4;i+46<=bytes.length;i++)if(bytes[i]===100&&bytes[i+1]===102&&bytes[i+2]===76&&bytes[i+3]===97){
@@ -51,6 +69,16 @@
       }
     }
     return result;
+  };
+  const abort = SourceBuffer.prototype.abort;
+  SourceBuffer.prototype.abort = function() {
+    if (state.id && this === state.buffer) state.stats.aborts++;
+    return abort.apply(this, arguments);
+  };
+  const remove = SourceBuffer.prototype.remove;
+  SourceBuffer.prototype.remove = function() {
+    if (state.id && this === state.buffer) state.stats.removes++;
+    return remove.apply(this, arguments);
   };
   const eos = MediaSource.prototype.endOfStream;
   MediaSource.prototype.endOfStream = function() {
@@ -117,10 +145,11 @@
     },
     begin(id,quality=27) {
       state.previousQueue=queueVersion();
-      state.id=String(id);state.queue=[];state.bytes=0;state.total=0;state.ended=false;state.error='';state.head=0;state.format=null;state.source=null;state.buffer=null;
+      state.id=String(id);state.queue=[];state.bytes=0;state.total=0;state.ended=false;state.error='';state.head=0;state.format=null;state.source=null;state.buffer=null;state.stats=fresh();
       window.__zbq.setMaxFormat(quality);
       window.__zbq.play([Number(id)],0,'track',String(id));
     },
+    stats() { return {...state.stats, total: state.total, ended: state.ended}; },
     drain() {
       let encoded='';
       const length=Math.min(state.bytes,CHUNK);
