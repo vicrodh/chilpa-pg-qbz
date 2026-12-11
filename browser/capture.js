@@ -25,9 +25,9 @@
     return JSON.stringify(selector.getCurrentPlayqueueVersion(store().getState()));
   }
   // Where an append sits on the track's timeline, from its boxes: an init segment
-  // (its timescale and default sample duration), or media with the decode time of
-  // its first fragment and the duration of all its samples. Null when the append
-  // is not whole boxes this can read.
+  // (the sound track's timescale and default sample duration), media with the
+  // decode time of its first fragment and the duration of all its samples, or
+  // both. Null when the append is not whole boxes this can read.
   function timing(bytes) {
     try {
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -48,23 +48,29 @@
       const top = walk(0, bytes.length);
       if (!top) return null;
       const moov = top.find(box => box[0] === 'moov');
+      let init = null;
       if (moov) {
-        const mdhd = child(child(child(moov, 'trak'), 'mdia'), 'mdhd'), trex = child(child(moov, 'mvex'), 'trex');
+        const traks = walk(moov[1], moov[2]).filter(box => box[0] === 'trak');
+        const handler = trak => { const hdlr = child(child(trak, 'mdia'), 'hdlr');
+          return hdlr ? String.fromCharCode(...bytes.subarray(hdlr[1] + 8, hdlr[1] + 12)) : ''; };
+        const sound = traks.find(trak => handler(trak) === 'soun') || traks[0];
+        const mdhd = child(child(sound, 'mdia'), 'mdhd'), trex = child(child(moov, 'mvex'), 'trex');
         if (!mdhd) return null;
-        return {init: true, timescale: view.getUint32(mdhd[1] + (bytes[mdhd[1]] === 1 ? 20 : 12)),
+        init = {init: true, timescale: view.getUint32(mdhd[1] + (bytes[mdhd[1]] === 1 ? 20 : 12)),
           duration: trex ? view.getUint32(trex[1] + 12) : 0};
       }
       let start = null, duration = 0;
       for (const moof of top.filter(box => box[0] === 'moof')) {
         for (const traf of walk(moof[1], moof[2]).filter(box => box[0] === 'traf')) {
-          let fallback = state.sampleDuration, decode = null;
-          for (const [kind, at] of walk(traf[1], traf[2])) {
+          let fallback = init ? init.duration : state.sampleDuration, decode = null;
+          for (const [kind, at, end] of walk(traf[1], traf[2])) {
             const flags = view.getUint32(at) & 0xffffff;
             if (kind === 'tfhd' && flags & 8) fallback = view.getUint32(at + 8 + (flags & 1 ? 8 : 0) + (flags & 2 ? 4 : 0));
             else if (kind === 'tfdt') decode = bytes[at] === 1 ? view.getUint32(at + 4) * 4294967296 + view.getUint32(at + 8) : view.getUint32(at + 4);
             else if (kind === 'trun') {
               const count = view.getUint32(at + 4), first = at + 8 + (flags & 1 ? 4 : 0) + (flags & 4 ? 4 : 0);
               const step = 4 * [0x100, 0x200, 0x400, 0x800].filter(bit => flags & bit).length;
+              if (first + count * step > end) return null;
               if (flags & 0x100) for (let i = 0; i < count; i++) duration += view.getUint32(first + i * step);
               else if (fallback) duration += count * fallback;
               else return null;
@@ -74,7 +80,8 @@
           if (start === null) start = decode;
         }
       }
-      return start === null ? null : {start, duration};
+      const media = start === null ? null : {start, duration};
+      return init ? {...init, media} : media;
     } catch (error) { return null; }
   }
   const add = MediaSource.prototype.addSourceBuffer;
@@ -137,7 +144,9 @@
     }
     if (found.init) {
       if (state.format) return 'init';
+      if (found.media && found.media.start !== 0) return 'start';
       state.timescale = found.timescale; state.sampleDuration = found.duration;
+      if (found.media) state.next = found.media.duration;
       return '';
     }
     if (!state.format) return 'start';
@@ -232,8 +241,12 @@
       window.__zbq.play([Number(id)],0,'track',String(id));
     },
     stats() {
-      const ranges=state.buffer?.buffered, held=[];
-      for(let i=0;i<(ranges?.length||0)&&i<8;i++)held.push([+ranges.start(i).toFixed(2),+ranges.end(i).toFixed(2)]);
+      const held=[];
+      try {
+        // A buffer taken off its source throws on `buffered`: the rest still reports.
+        const ranges=state.buffer?.buffered;
+        for(let i=0;i<(ranges?.length||0)&&i<8;i++)held.push([+ranges.start(i).toFixed(2),+ranges.end(i).toFixed(2)]);
+      } catch (error) { held.push(String(error?.name)); }
       return {...state.stats, total: state.total, ended: state.ended, next: state.next,
         at: state.media ? +state.media.currentTime.toFixed(2) : null, buffered: held};
     },
@@ -276,6 +289,10 @@
     },
     // Back to the start before pausing: the official player keeps its position, and
     // a page loaded again for a retry of this track would start where this one ended.
-    stop() { window.__zbq?.seek(0);window.__zbq?.pause();state.id='';state.queue=[];state.bytes=0;state.head=0; }
+    stop() {
+      state.id='';state.queue=[];state.bytes=0;state.head=0;
+      window.__zbq?.pause();
+      try { window.__zbq?.seek(0); } catch (error) {}
+    }
   };
 })();

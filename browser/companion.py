@@ -425,7 +425,9 @@ class Companion:
                             "JSON.stringify(window.__relay.drain())"))
                     if value["error"]:
                         raise RuntimeError(
-                            "Firefox capture exceeded its transfer budget"
+                            "Media arrived out of order"
+                            if value["error"] == "Media arrived out of order"
+                            else "Firefox capture exceeded its transfer budget"
                         )
                     if value.get("format") and process is None:
                         original = value["format"]
@@ -619,6 +621,7 @@ class Companion:
                     "The player stopped delivering media": "capture_stalled",
                     "A retried capture decoded different audio": "retry_mismatch",
                     "A retried capture delivered another stream": "retry_mismatch",
+                    "Media arrived out of order": "capture_order",
                 }.get(str(error), "preparation_failed")
                 job.error = "Firefox could not prepare this track. Retry playback or reconnect in Qobuz settings."
             self.record({"event": "preparation_failed", "track": job.track, "type": type(error).__name__,

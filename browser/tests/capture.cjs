@@ -163,6 +163,38 @@ function drained() {
   console.log('Media out of order ends the capture before it is handed on');
 }
 
+{
+  // An init and the first media in one append are placed together.
+  const {sink} = capture(false);
+  const both = Uint8Array.from([...initSegment(), ...segment(0, 4, 1)]), next = segment(4 * 4608, 4, 2);
+  sink.appendBuffer(both); sink.appendBuffer(next);
+  const {bytes, value} = drained();
+  assert.deepEqual(bytes, Buffer.concat([both, next]));
+  assert.equal(value.error, '');
+  console.log('An init that carries the first media starts the timeline');
+}
+
+{
+  // Stopping pauses and clears even when the official seek throws, and a buffer
+  // that throws on `buffered` still leaves the rest of the stats.
+  const {sink} = capture(false);
+  sink.appendBuffer(initSegment());
+  Object.defineProperty(sink, 'buffered', {get() { throw Object.assign(new Error('gone'), {name: 'InvalidStateError'}); }});
+  const stats = context.window.__relay.stats();
+  assert.equal(JSON.stringify(stats.buffered), '["InvalidStateError"]');
+  assert.equal(stats.captured, 1);
+  const zbq = context.window.__zbq, seek = zbq.seek, pause = zbq.pause;
+  let paused = false;
+  zbq.seek = () => { throw new Error('no position'); };
+  zbq.pause = () => { paused = true; };
+  context.window.__relay.stop();
+  zbq.seek = seek; zbq.pause = pause;
+  assert.equal(paused, true);
+  delete sink.buffered;
+  assert.equal(context.window.__relay.drain().queued, 0);
+  console.log('Stopping and stats survive a throwing seek and a detached buffer');
+}
+
 const stored = new Map();
 context.localStorage = {setItem: (key, value) => stored.set(key, value), getItem: key => stored.get(key)};
 context.window.__zbqMods = [{STORAGE_USER_KEY: 'localuser'}];
