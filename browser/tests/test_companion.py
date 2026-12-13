@@ -1,9 +1,11 @@
 import asyncio
+import base64
 import json
 from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch, AsyncMock
@@ -203,6 +205,37 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["format"], {"codec": "wav"})
         self.assertTrue(result["url"].endswith("/audio/pending"))
 
+    async def test_a_track_already_prepared_is_handed_over_without_the_browser(self):
+        # Chilpa opens a track again at its turn when opening it ahead timed out.
+        # The audio is already here; checking the account would start Firefox,
+        # closed meanwhile, and leave seconds of silence between two tracks.
+        job = Job("42", 27, "ready", self.companion.cache / "ready.wav")
+        job.format = {"codec": "wav", "sample_rate": 44100}
+        job.first.set()
+        job.finished.set()
+        self.companion.jobs[("42", 27)] = job
+        self.companion.tickets["ready"] = job
+        self.companion.account = AsyncMock(side_effect=AssertionError("the browser was asked"))
+        response = await self.companion.resolve({"track": "42", "quality": 27})
+        self.assertEqual(response.status, 200)
+        self.assertTrue(json.loads(response.text)["url"].endswith("/audio/ready"))
+        self.companion.account.assert_not_awaited()
+        self.companion.setup = SimpleNamespace(phase="login", cancel=AsyncMock(), settled=AsyncMock())
+        self.companion.account = AsyncMock(return_value={"session": {"entitlements": {}}})
+        response = await self.companion.resolve({"track": "42", "quality": 27})
+        self.assertEqual(response.status, 403, "after signing out the account is asked again")
+
+    async def test_a_track_whose_preparation_failed_checks_the_account_again(self):
+        job = Job("42", 27, "failed", self.companion.cache / "failed.wav")
+        job.error, job.error_code = "Capture failed", "capture_failed"
+        job.first.set()
+        job.finished.set()
+        self.companion.jobs[("42", 27)] = job
+        self.companion.account = AsyncMock(return_value={"session": {"entitlements": {}}})
+        response = await self.companion.resolve({"track": "42", "quality": 27})
+        self.assertEqual(response.status, 403)
+        self.companion.account.assert_awaited_once()
+
     async def test_catalog_metadata_is_bound_to_the_requested_track(self):
         self.companion.account = AsyncMock(return_value={"session": {"entitlements": {"lossless_streaming": True}}})
         async def prepared(job):
@@ -223,6 +256,123 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(supplied, {"duration_ms":180000,"available":True})
             else:
                 self.assertIsNone(supplied)
+
+    def retried(self, pcm, attempts, gate=None):
+        """A capture that decodes `attempts[n]` bytes of `pcm` on try n, after the gate."""
+        form = {"codec": "flac", "sample_rate": 44100, "channels": 2, "bits": 16, "frames": len(pcm) // 4, "md5": ""}
+        prefix, length = header(form)
+        served = []
+        async def capture(job, timings, mark, info, deadline=None):
+            served.append(job.available)
+            if job.format is None:
+                job.format = {**form, "codec": "wav"}
+                job.size, job.header = len(prefix) + length, len(prefix)
+                job.path.write_bytes(prefix)
+                job.available = len(prefix)
+            attempt = attempts[len(served) - 1]
+            if isinstance(attempt, Exception):
+                raise attempt
+            if gate and len(served) > 1:
+                await gate.wait()
+            stream = asyncio.StreamReader()
+            stream.feed_data(attempt)
+            stream.feed_eof()
+            decoded = await self.companion.collect_pcm(job, SimpleNamespace(stdout=stream), timings, info, job.available)
+            job.first.set()
+            if decoded != job.size:
+                raise RuntimeError("Decoded samples did not match the complete track length")
+        self.companion.capture = capture
+        return prefix, served
+
+    async def test_a_retry_that_decodes_other_audio_ends_instead_of_hanging(self):
+        """The real capture, with `cat` for FFmpeg: once the collector stops on a
+        difference, nothing reads FFmpeg's output, and feeding it must not wait."""
+        decoder = Path(self.temp.name) / "decoder"
+        decoder.write_text("#!/bin/sh\nexec cat\n")
+        decoder.chmod(0o755)
+        mib = 1 << 20
+        form = {"codec": "flac", "sample_rate": 44100, "channels": 2, "bits": 16, "frames": 4 * mib // 4, "md5": ""}
+        class Page:
+            def __init__(self):
+                self.sent, self.process = 0, SimpleNamespace(returncode=None)
+                self.reset_player, self.local = AsyncMock(), AsyncMock()
+            def value(self):
+                chunk = bytes(min(mib, 4 * mib - self.sent))
+                self.sent += len(chunk)
+                return {"data": base64.b64encode(chunk).decode(), "ended": not chunk,
+                        "error": "", "format": form, "queued": 0}
+            async def prepare_capture(self, track, quality, metadata=None):
+                return {"duration_ms": round(mib / 44.1), "available": True}, self.value()
+            async def evaluate(self, expression):
+                return json.dumps(self.value()) if "drain" in expression else "null"
+            async def close(self):
+                pass
+        self.companion.args.ffmpeg = str(decoder)
+        self.companion.browser = Page()
+        job = Job("7", 27, "differs", self.companion.cache / "differs.wav")
+        prefix, length = header(form)
+        job.format, job.size, job.header = {**form, "codec": "wav"}, len(prefix) + length, len(prefix)
+        job.path.write_bytes(prefix + bytes([1]) * 65536)
+        job.available = len(prefix) + 65536
+        with self.assertRaisesRegex(RuntimeError, "A retried capture decoded different audio"):
+            await asyncio.wait_for(
+                self.companion.capture(job, {}, lambda stage: None, {}, time.monotonic() + 180), 15)
+        self.assertEqual(job.path.read_bytes()[:job.available], prefix + bytes([1]) * 65536)
+
+    def events(self):
+        log = self.companion.directory / "playback.log"
+        return [json.loads(line.split(" ", 1)[1]) for line in log.read_text().splitlines()]
+
+    async def test_a_failed_capture_is_taken_again_into_the_same_file(self):
+        pcm = bytes(range(256)) * 64
+        prefix, served = self.retried(pcm, [pcm[:6000], pcm])
+        job = Job("7", 27, "retry", self.companion.cache / "retry.wav")
+        await self.companion.prepare(job)
+        self.assertEqual(job.error, "")
+        self.assertEqual(served, [0, len(prefix) + 6000], "the second try starts from what readers already hold")
+        self.assertEqual(job.path.read_bytes(), prefix + pcm)
+        events = [event for event in self.events() if event["event"] != "playback_start"]
+        self.assertEqual([event["event"] for event in events], ["capture_failed", "track_ready"])
+        self.assertEqual(events[0]["error"], "Decoded samples did not match the complete track length")
+        self.assertTrue(events[0]["retry"])
+        self.assertEqual(events[1]["attempts"], 2)
+
+    async def test_a_reader_during_a_retry_gets_the_whole_track(self):
+        pcm = bytes(range(256)) * 64
+        gate = asyncio.Event()
+        prefix, _ = self.retried(pcm, [pcm[:6000], pcm], gate)
+        job = Job("7", 27, "retry", self.companion.cache / "retry.wav")
+        self.companion.tickets["retry"] = job
+        self.companion.jobs[("7", 27)] = job
+        preparing = asyncio.create_task(self.companion.prepare(job))
+        response = await self.client.get("/audio/retry")
+        self.assertEqual(response.status, 200)
+        reader = asyncio.create_task(response.read())
+        await asyncio.sleep(0.05)
+        self.assertFalse(reader.done(), "the reader waits through the retry instead of failing")
+        gate.set()
+        self.assertEqual(await asyncio.wait_for(reader, 2), prefix + pcm)
+        await preparing
+        self.assertEqual(job.error, "")
+
+    async def test_a_retry_that_decodes_other_audio_fails_and_keeps_what_was_served(self):
+        pcm = bytes(range(256)) * 64
+        other = bytes(len(pcm))
+        prefix, served = self.retried(pcm, [pcm[:6000], other])
+        job = Job("7", 27, "retry", self.companion.cache / "retry.wav")
+        await self.companion.prepare(job)
+        self.assertEqual(job.error_code, "retry_mismatch")
+        self.assertEqual(len(served), 2, "a mismatch is not taken a third time")
+        self.assertEqual(job.path.read_bytes(), prefix + pcm[:6000])
+
+    async def test_a_failure_another_capture_cannot_change_is_not_retried(self):
+        pcm = bytes(range(256)) * 64
+        _, served = self.retried(pcm, [RuntimeError("The browser returned an incomplete preview")])
+        job = Job("7", 27, "retry", self.companion.cache / "retry.wav")
+        await self.companion.prepare(job)
+        self.assertEqual(len(served), 1)
+        self.assertEqual(job.error_code, "track_stream_mismatch")
+        self.assertEqual(self.events()[-1]["event"], "preparation_failed")
 
     async def test_unfinished_range_waits_for_real_bytes(self):
         path = self.companion.cache / "test.wav"

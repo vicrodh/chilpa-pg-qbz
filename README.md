@@ -19,7 +19,7 @@ this plugin decrypts streams. Audible playback uses Chilpa's audio engine.
 
 Opening Qobuz pages, albums, artists, playlists or search prepares Firefox in the
 background. This moves browser startup ahead of Play without selecting an audio
-output or fetching a track. Firefox still closes after 45 seconds without further
+output or fetching a track. Firefox still closes after two minutes without further
 browsing or audio preparation. Playing immediately from a cold browser still
 requires startup; service latency and the bounded stream retry remain.
 
@@ -78,7 +78,7 @@ control is a separate host feature and is not supplied by this plugin.
 
 Preparation is bounded: two tracks, 2 GiB total cache, 1 GiB PCM and 480 MiB captured
 compressed data per track, three minutes per preparation. Long recordings that
-exceed these budgets fail. Firefox closes after 45 seconds without preparation
+exceed these budgets fail. Firefox closes after two minutes without preparation
 and is restarted when needed. Its first startup can delay playback.
 
 ## Accounts and privacy
