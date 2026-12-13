@@ -865,7 +865,7 @@
   },
   "package_name": "pg-qbz",
   "source_name": "Qobuz",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "validation_pending": false,
   "manifest_only_revision": {
     "original_tested_zip_sha256": "80d256ea96bb32feaf6a52511c5852acb138790ec566fe7999c4f90669edd3ce",
@@ -1017,6 +1017,26 @@
     "pending": [
       "Owner smoke of the exact 0.1.7 Windows ZIP.",
       "Linux and macOS 0.1.7 packages are not built or smoked. 0.1.7 also changes code they run: host-call replies get a reader of their own in src/runtime/process.rs, the browser transport is split into direct and relayed calls, and the helper's companion and launch code gained Windows branches."
+    ]
+  },
+  "release_0_1_8": {
+    "source_tree": "85b26f999d452168fe582ee7aa39e1caec4089d3",
+    "changes": [
+      "A capture follows the stream's own timeline: each append is placed by its init and fragment boxes, a piece already taken is left out, and a gap ends the capture before its audio reaches a decoder.",
+      "A capture ends at the stream's own length, not at the page's media source duration, which can stop short of the audio.",
+      "The media element is found where its source is attached, so a reloaded page that never calls play() no longer stalls the capture.",
+      "A failed capture is retried by a fresh page, up to three times, into the same file; a capture without new media for 20 s fails as stalled. Preparation events go to playback.log beside the profile.",
+      "A capture whose decoder output nobody reads now ends instead of blocking every later track; the three-minute limit covers the whole preparation.",
+      "A track already prepared is handed over without asking the account, removing a cold Firefox start between tracks.",
+      "Firefox stays open two minutes after the last preparation, up from 45 s.",
+      "Home library sections link to their library view, and each library view names the kinds of row it lists."
+    ],
+    "checks": [
+      "Owner smoke on Linux x86_64 with the test package built from the same tree (ZIP 05cb43b2…), installed in the owner's profile.",
+      "Five plays of one track in a row: 5 of 5 at the first attempt with matching MD5; on a real stream of 36 segments every append was placed."
+    ],
+    "pending": [
+      "macOS and Windows 0.1.8 packages are built and loaded in Chilpa 0.1.4 by CI; sign-in and playback were not repeated on them."
     ]
   }
 }
