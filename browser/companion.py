@@ -46,6 +46,11 @@ HELD_SECONDS = 0.5
 # Chilpa asks for a window again within a second, and opens a track again for
 # another output or mode in about as long.
 LEFT_SECONDS = 3
+# A host that marks its resolves (Chilpa 0.1.6 and later) says "play" for a
+# track the listener asked for now and "preload" for one read ahead. A track
+# asked to play takes the slot at once from one nobody reads and nobody asked
+# for since (Companion.outranks), and the place in the queue of one read ahead
+# and passed over. Without the mark, the rules above stand alone.
 LINK_CHECK_SECONDS = 0.1
 PLAYBACK_LOG_LIMIT = 256 * 1024
 # Failures a second capture of the same track cannot change.
@@ -109,6 +114,9 @@ class Job:
     readers: int = 0
     # /resolve requests waiting for this track's first audio.
     resolving: int = 0
+    # Those of them that asked to play it now, and when the last such came.
+    asked: int = 0
+    asked_at: float = 0.0
     # Open connections that asked for this track's audio: transport -> Link.
     links: dict = field(default_factory=dict)
     # Whether a client that keeps its connection has read it.
@@ -340,6 +348,7 @@ class Companion:
             self.tickets.pop(job.ticket, None)
             job.path.unlink(missing_ok=True)
             job = None
+        play = body.get("purpose") == "play"
         if job is None:
             completed = sorted(
                 (
@@ -357,6 +366,8 @@ class Companion:
                 self.jobs.pop((old.track, old.quality), None)
                 self.tickets.pop(old.ticket, None)
                 old.path.unlink(missing_ok=True)
+            if play:
+                self.make_room(track)
             if len(self.jobs) >= MAX_JOBS:
                 return web.json_response(
                     {"error": "Preparation queue full"}, status=429
@@ -373,12 +384,17 @@ class Companion:
             job.task = asyncio.create_task(self.prepare(job))
         job.created = time.monotonic()
         job.resolving += 1
+        if play:
+            job.asked += 1
+            job.asked_at = job.created
         try:
             await asyncio.wait_for(job.first.wait(), 17)
         except asyncio.TimeoutError:
             pass
         finally:
             job.resolving -= 1
+            if play:
+                job.asked -= 1
         if job.error:
             return web.json_response(
                 {"code": job.error_code, "error": job.error}, status=502
@@ -391,6 +407,32 @@ class Companion:
                 "preview": False,
             }
         )
+
+    def make_room(self, track):
+        """A track the listener asked to play takes the place of one waiting
+        for the slot that nobody reads: read ahead and passed over, or asked
+        for before the listener moved on. One only read ahead goes first. A
+        read-ahead's resolve is answered before its audio comes, and Chilpa
+        then waits on that audio as its reader: a reader that has had none
+        yet loses nothing, and its track is opened again when it comes up."""
+        for other in sorted(self.jobs.values(), key=lambda j: (j.asked > 0, j.created)):
+            if len(self.jobs) < MAX_JOBS:
+                return
+            if (other is self.holder or other.finished.is_set()
+                    or (other.first.is_set() and (other.readers or self.linked(other)))):
+                continue
+            self.jobs.pop((other.track, other.quality), None)
+            self.tickets.pop(other.ticket, None)
+            other.superseded_by = track
+            if other.task is not None and not other.task.done():
+                other.task.cancel()
+            self.record({"event": "preparation_dropped", "track": other.track, "for": track})
+
+    def outranks(self, job, holder):
+        """Whether the listener asked to play `job` after anything asked of
+        `holder`, which nobody reads: the listener moved on from it."""
+        return (job.asked > 0 and job.asked_at > holder.asked_at
+                and holder.readers == 0 and not self.linked(holder))
 
     @staticmethod
     def wanted(job):
@@ -462,21 +504,27 @@ class Companion:
         """While `job` waits for the slot: Next leaves a track whose capture
         keeps the slot, and Chilpa says it was skipped only once the next track
         plays, which this slot blocks. A track left behind gives way to one
-        somebody waits for."""
+        somebody waits for, at once to one the listener asked to play."""
         while True:
             await asyncio.sleep(LINK_CHECK_SECONDS)
             holder = self.holder
             if (
-                holder is not None
-                and holder is not job
-                and self.waiting(job)
-                and holder.task is not None
-                and not holder.task.done()
-                and not holder.task.cancelling()
-                and self.left(holder)
+                holder is None
+                or holder is job
+                or holder.task is None
+                or holder.task.done()
+                or holder.task.cancelling()
             ):
-                holder.superseded_by = job.track
-                holder.task.cancel()
+                continue
+            if self.outranks(job, holder):
+                why = "asked"
+            elif self.waiting(job) and self.left(holder):
+                why = "left"
+            else:
+                continue
+            holder.superseded_by = job.track
+            self.record({"event": "slot_given", "track": holder.track, "to": job.track, "why": why})
+            holder.task.cancel()
 
     def record(self, event):
         """One line per preparation event: on stderr, and in a small log beside the

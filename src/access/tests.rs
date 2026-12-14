@@ -8,6 +8,8 @@ struct BrowserFixture {
   endpoint: Value,
   worker: tokio::task::JoinHandle<()>,
   state: std::sync::Arc<std::sync::Mutex<(String, bool, bool)>>,
+  /// Every request it was sent: its request line and its body.
+  heard: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
 }
 impl BrowserFixture {
   async fn confirmed() -> Self {
@@ -16,6 +18,8 @@ impl BrowserFixture {
       json!({"protocol":1,"port":listener.local_addr().unwrap().port(),"key":"x".repeat(43)});
     let state = std::sync::Arc::new(std::sync::Mutex::new(("verify".to_string(), false, false)));
     let shared = state.clone();
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = heard.clone();
     let worker = tokio::spawn(async move {
       loop {
         let (socket, _) = listener.accept().await.unwrap();
@@ -23,6 +27,7 @@ impl BrowserFixture {
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
         let session = line.starts_with("POST /session ");
+        let request_line = line.trim_end().to_string();
         let mut length = 0;
         loop {
           line.clear();
@@ -37,6 +42,7 @@ impl BrowserFixture {
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).await.unwrap();
         let request: Value = serde_json::from_slice(&bytes).unwrap();
+        noted.lock().unwrap().push((request_line, request.clone()));
         let (phase, invalid, snap) = {
           let mut state = shared.lock().unwrap();
           if request["action"] == "verified" {
@@ -56,7 +62,7 @@ impl BrowserFixture {
         reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
       }
     });
-    Self { endpoint, worker, state }
+    Self { endpoint, worker, state, heard }
   }
 }
 impl Drop for BrowserFixture {
@@ -81,6 +87,30 @@ async fn confirmed_browser_session_is_usable_without_a_second_manual_check() {
   assert!(!first.to_string().contains("fixture-token"));
   let second = access.form(&api, "es").await;
   assert_eq!(first["revision"], second["revision"]);
+}
+
+#[tokio::test]
+async fn a_resolve_tells_the_browser_its_purpose_only_when_it_has_one() {
+  let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+  let fixture = BrowserFixture::confirmed().await;
+  let directory = tempfile::tempdir().unwrap();
+  let access = AccessController::new(directory.path());
+  access.configure(fixture.endpoint.clone());
+  let api = QobuzClient::new().unwrap();
+  access.load(&api).await.unwrap();
+  access.refresh(&api).await.unwrap();
+  for purpose in [Some("play"), Some("preload"), None] {
+    let _ = access.resolve(7, 27, None, purpose).await;
+  }
+  let resolves: Vec<Value> = fixture
+    .heard
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|(line, _)| line.starts_with("POST /resolve "))
+    .map(|(_, body)| body["purpose"].clone())
+    .collect();
+  assert_eq!(resolves, [json!("play"), json!("preload"), Value::Null]);
 }
 
 #[tokio::test]
