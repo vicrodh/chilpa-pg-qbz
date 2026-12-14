@@ -411,12 +411,15 @@ class Companion:
     def make_room(self, track):
         """A track the listener asked to play takes the place of one waiting
         for the slot that nobody reads: read ahead and passed over, or asked
-        for before the listener moved on. One only read ahead goes first."""
+        for before the listener moved on. One only read ahead goes first. A
+        read-ahead's resolve is answered before its audio comes, and Chilpa
+        then waits on that audio as its reader: a reader that has had none
+        yet loses nothing, and its track is opened again when it comes up."""
         for other in sorted(self.jobs.values(), key=lambda j: (j.asked > 0, j.created)):
             if len(self.jobs) < MAX_JOBS:
                 return
-            if (other is self.holder or other.finished.is_set() or other.readers
-                    or self.linked(other)):
+            if (other is self.holder or other.finished.is_set()
+                    or (other.first.is_set() and (other.readers or self.linked(other)))):
                 continue
             self.jobs.pop((other.track, other.quality), None)
             self.tickets.pop(other.ticket, None)

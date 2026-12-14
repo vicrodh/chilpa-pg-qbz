@@ -734,6 +734,45 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured, ["1", "3"])
         self.assertIn({"event": "preparation_dropped", "track": "2", "for": "3"}, self.events())
 
+    async def test_a_track_asked_to_play_takes_the_place_of_one_whose_reader_waits_for_audio(self):
+        # The resolve of a read-ahead is answered before its audio comes, and
+        # Chilpa's preload then waits on that audio: the waiting read counted
+        # as a reader, and a click while it waited for the slot was refused.
+        captured, _ = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        playing = await self.reader(ticket)
+        preload = self.queued("2")
+        preload.resolving = 0
+        session = ClientSession()
+        self.addAsyncCleanup(session.close)
+        waiting = asyncio.create_task(session.get(await self.audio(preload.ticket), headers={"Range": "bytes=0-1023"}))
+        for _ in range(200):
+            if preload.readers:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(preload.readers, 1)
+        await playing.close()
+        response = await asyncio.wait_for(self.ask("3", "play"), 5)
+        self.assertEqual(response.status, 200)
+        answer = await asyncio.wait_for(waiting, 5)
+        self.assertNotEqual(answer.status, 206, "the waiting read hears nothing invented")
+        answer.release()
+        self.assertNotIn(("2", 27), self.companion.jobs)
+        self.assertEqual(captured, ["1", "3"])
+        self.assertIn({"event": "preparation_dropped", "track": "2", "for": "3"}, self.events())
+
+    async def test_a_track_being_read_keeps_its_place(self):
+        # One whose reader already hears it is not dropped for a click.
+        self.slot_captures(endless={"1", "2"})
+        first = await self.ticket("1")
+        await self.reader(first)
+        second = self.queued("2")
+        second.first.set()
+        second.readers = 1
+        response = await asyncio.wait_for(self.ask("3", "play"), 2)
+        self.assertEqual(response.status, 429)
+        self.assertIn(("2", 27), self.companion.jobs)
+
     async def test_a_track_read_ahead_takes_no_place_from_others(self):
         self.slot_captures(endless={"1"})
         ticket = await self.ticket("1")
