@@ -642,6 +642,108 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(preload.task, 2)
         self.assertEqual((playing.error, captured), ("", ["1", "2"]))
 
+    def ask(self, track, purpose):
+        """A /resolve from a host that marks its resolves."""
+        return asyncio.create_task(self.companion.resolve({"track": track, "quality": 27, "purpose": purpose}))
+
+    async def test_a_track_asked_to_play_takes_the_slot_at_once(self):
+        # A host that marks its resolves says a Next asked for the next track:
+        # the left track's three seconds are not waited for.
+        captured, _ = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        playing = await self.reader(ticket)
+        left = self.companion.tickets[ticket]
+        await playing.close()
+        started = time.monotonic()
+        response = await asyncio.wait_for(self.ask("2", "play"), 5)
+        self.assertEqual(response.status, 200)
+        self.assertLess(time.monotonic() - started, 1, "the track asked for waited for the left one")
+        self.assertEqual((left.error, captured), ("Preparation cancelled", ["1", "2"]))
+        self.assertIn({"event": "slot_given", "track": "1", "to": "2", "why": "asked"}, self.events())
+
+    @patch("companion.LEFT_SECONDS", 0.6)
+    async def test_a_track_read_ahead_still_waits_for_the_left_one(self):
+        captured, _ = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        playing = await self.reader(ticket)
+        await playing.close()
+        started = time.monotonic()
+        response = await asyncio.wait_for(self.ask("2", "preload"), 5)
+        self.assertEqual(response.status, 200)
+        self.assertGreaterEqual(time.monotonic() - started, 0.6)
+        self.assertEqual(captured, ["1", "2"])
+
+    async def test_a_track_asked_to_play_leaves_the_slot_to_one_being_read(self):
+        captured, finish = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        await self.reader(ticket)
+        playing = self.companion.tickets[ticket]
+        asked = self.ask("2", "play")
+        await asyncio.sleep(1)
+        self.assertFalse(playing.finished.is_set(), "a track being read lost its slot")
+        finish["1"].set()
+        self.assertEqual((await asyncio.wait_for(asked, 3)).status, 200)
+        self.assertEqual((playing.error, captured), ("", ["1", "2"]))
+
+    async def test_a_track_asked_later_keeps_the_slot_from_one_asked_before(self):
+        # The listener asked for 2, then for 1: the request for 2 runs on in
+        # the helper after Chilpa gave it up, and must not take 1's slot while
+        # 1's reader is on its way.
+        captured, finish = self.slot_captures(endless={"1"})
+        await asyncio.wait_for(self.ask("1", "play"), 3)
+        playing = self.companion.jobs[("1", 27)]
+        stale = self.queued("2")
+        stale.asked, stale.asked_at = 1, playing.asked_at - 1
+        await asyncio.sleep(1)
+        self.assertFalse(playing.finished.is_set(), "a request asked before took the slot")
+        finish["1"].set()
+        await asyncio.wait_for(stale.task, 2)
+        self.assertEqual(captured, ["1", "2"])
+
+    async def test_a_track_read_ahead_asked_to_play_takes_the_slot_at_once(self):
+        # Next while the next track's preload waits for the slot: the host asks
+        # for that track again, to play now.
+        captured, _ = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        playing = await self.reader(ticket)
+        preload = self.ask("2", "preload")
+        await asyncio.sleep(0.3)
+        await playing.close()
+        started = time.monotonic()
+        asked = await asyncio.wait_for(self.ask("2", "play"), 5)
+        self.assertLess(time.monotonic() - started, 1, "the track asked for waited for the left one")
+        read_ahead = await asyncio.wait_for(preload, 1)
+        self.assertEqual((asked.status, read_ahead.status), (200, 200))
+        self.assertEqual(json.loads(asked.text)["url"], json.loads(read_ahead.text)["url"])
+        self.assertEqual(captured, ["1", "2"])
+
+    async def test_a_track_asked_to_play_takes_the_place_of_one_passed_over(self):
+        # A click on another track while the playing one is captured and the
+        # next one's preload waits: the queue of two is full, and the track
+        # clicked used to be refused and passed over.
+        captured, _ = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        playing = await self.reader(ticket)
+        preload = self.queued("2")
+        await playing.close()
+        response = await asyncio.wait_for(self.ask("3", "play"), 5)
+        self.assertEqual(response.status, 200)
+        await asyncio.gather(preload.task, return_exceptions=True)
+        self.assertEqual(preload.error, "Preparation cancelled")
+        self.assertNotIn(("2", 27), self.companion.jobs)
+        self.assertEqual(captured, ["1", "3"])
+        self.assertIn({"event": "preparation_dropped", "track": "2", "for": "3"}, self.events())
+
+    async def test_a_track_read_ahead_takes_no_place_from_others(self):
+        self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        await self.reader(ticket)
+        self.queued("2")
+        response = await asyncio.wait_for(self.ask("3", "preload"), 2)
+        self.assertEqual(response.status, 429)
+        unmarked = await asyncio.wait_for(self.companion.resolve({"track": "3", "quality": 27}), 2)
+        self.assertEqual(unmarked.status, 429)
+
     async def stop(self, ticket):
         response = await self.client.post(
             "/stop", headers={"Authorization": "Bearer " + self.companion.key}, json={"ticket": ticket})

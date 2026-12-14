@@ -255,7 +255,10 @@ impl CatalogService {
       .await
   }
 
-  pub(crate) async fn resolve_track(&self, request: Value) -> RpcResult {
+  /// `marked`: the host tells a resolve asked to play now ("play") from one
+  /// read ahead ("preload"). Without it every resolve says "play", which then
+  /// means nothing, and none is passed on.
+  pub(crate) async fn resolve_track(&self, request: Value, marked: bool) -> RpcResult {
     let id: u64 =
       parse_reference(&request, "track")?.parse().map_err(|_| RpcFault::invalid("track"))?;
     let rate = request.pointer("/output/max_rate").and_then(Value::as_u64).unwrap_or(192_000);
@@ -269,14 +272,19 @@ impl CatalogService {
     };
     self.require_session().await?;
     let metadata = self.playback_metadata.get(id);
+    let purpose = request["purpose"]
+      .as_str()
+      .filter(|purpose| marked && matches!(*purpose, "play" | "preload"));
     let normalization = metadata.as_ref().and_then(|value| value.get("normalization")).cloned();
-    let (resolved, track) =
-      tokio::join!(self.session.access.resolve(id, quality.id() as u32, metadata), async {
+    let (resolved, track) = tokio::join!(
+      self.session.access.resolve(id, quality.id() as u32, metadata, purpose),
+      async {
         match normalization {
           Some(value) => Ok(json!({"normalization":value})),
           None => self.lookup_track(id).await,
         }
-      });
+      }
+    );
     let mut answer = resolved.map_err(|message| RpcFault::new(-32000, message))?;
     let format = &answer["format"];
     let actual_rate = format["sample_rate"].as_u64().unwrap_or(0);

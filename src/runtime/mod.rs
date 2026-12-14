@@ -21,6 +21,8 @@ pub struct Runtime {
   catalog: CatalogService,
   account_epoch: RwLock<()>,
   playback_negotiated: AtomicBool,
+  /// The host marks a resolve asked to play now apart from one read ahead.
+  purpose_negotiated: AtomicBool,
   collections_negotiated: AtomicBool,
   articles_negotiated: AtomicBool,
 }
@@ -37,6 +39,7 @@ impl Runtime {
       session,
       account_epoch: RwLock::new(()),
       playback_negotiated: AtomicBool::new(false),
+      purpose_negotiated: AtomicBool::new(false),
       collections_negotiated: AtomicBool::new(false),
       articles_negotiated: AtomicBool::new(false),
     })
@@ -160,7 +163,9 @@ impl Runtime {
       "artist.get" => catalog.load_artist(request).await,
       "playlist.get" => catalog.load_playlist(request).await,
       "search" => catalog.search_catalog(request).await,
-      "track.resolve" => catalog.resolve_track(request).await,
+      "track.resolve" => {
+        catalog.resolve_track(request, self.purpose_negotiated.load(Ordering::Relaxed)).await
+      }
       "track.get" => {
         let identifier = catalog::parse_reference(&request, "track")?
           .parse()
@@ -191,6 +196,9 @@ impl Runtime {
     let articles = request["features"]["article_pages"].as_u64() == Some(1);
     self.collections_negotiated.store(collection, Ordering::Relaxed);
     self.articles_negotiated.store(articles, Ordering::Relaxed);
+    self
+      .purpose_negotiated
+      .store(request["features"]["resolve_purpose"].as_u64() == Some(1), Ordering::Relaxed);
     let session = self.session.clone();
     tokio::spawn(async move {
       if !session.network.load(Ordering::Relaxed) {
@@ -204,7 +212,7 @@ impl Runtime {
     let mut reply = json!({"protocol":1,"capabilities":{"source_name":"Qobuz","auth":"browser","home":true,
       "library":["albums","tracks","artists","playlists","labels"],"pages":true,"genre_discovery":1,
       "playlist_edit":true,"search":true,"scene_search_limit":1000,"resolve":true,
-      "favorites":true,"track_lyrics":1,"playback_events":1}});
+      "favorites":true,"track_lyrics":1,"playback_events":1,"resolve_purpose":1}});
     let spanish = self.session.language().as_deref() == Some("es");
     if request["features"]["source_navigation"].as_u64() == Some(1) {
       reply["capabilities"]["source_navigation"] =
@@ -309,5 +317,18 @@ mod tests {
       runtime.greet(json!({"features":{"source_navigation":1,"collection_pages":1}})).unwrap();
     assert_eq!(old["capabilities"]["source_navigation"].as_array().unwrap().len(), 1);
     assert!(!source_navigation(false, true, true).iter().any(|entry| entry["id"] == "home"));
+  }
+
+  #[tokio::test]
+  async fn a_resolve_purpose_counts_only_from_a_host_that_marks_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = Runtime::at(directory.path().into());
+    let reply = runtime.greet(json!({"features":{}})).unwrap();
+    assert_eq!(reply["capabilities"]["resolve_purpose"], 1);
+    assert!(!runtime.purpose_negotiated.load(Ordering::Relaxed));
+    runtime.greet(json!({"features":{"resolve_purpose":1}})).unwrap();
+    assert!(runtime.purpose_negotiated.load(Ordering::Relaxed));
+    runtime.greet(json!({"features":{"resolve_purpose":true}})).unwrap();
+    assert!(!runtime.purpose_negotiated.load(Ordering::Relaxed));
   }
 }

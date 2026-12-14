@@ -136,6 +136,7 @@ impl AccessController {
     track: u64,
     quality: u32,
     metadata: Option<Value>,
+    purpose: Option<&str>,
   ) -> Result<Value, String> {
     let connection = self
       .state
@@ -148,7 +149,7 @@ impl AccessController {
       .request(
         &connection,
         "resolve",
-        json!({"track":track.to_string(),"quality":quality,"metadata":metadata}),
+        json!({"track":track.to_string(),"quality":quality,"metadata":metadata,"purpose":purpose}),
       )
       .await
   }
