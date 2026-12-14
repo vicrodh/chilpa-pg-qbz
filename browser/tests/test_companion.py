@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch, AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from companion import Companion, Job
 from driver import BrowserSessionExpired
@@ -396,6 +396,290 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             job.finished.set()
             job.changed.notify_all()
         self.assertEqual(await asyncio.wait_for(reader, 1), b"0123")
+
+
+    def slot_captures(self, endless):
+        """Captures that record their order. A track in `endless` keeps
+        delivering audio, as Firefox does through a long track, until its event
+        in the returned dict is set or the capture is cancelled; any other
+        track is prepared at once."""
+        captured = []
+        finish = {track: asyncio.Event() for track in endless}
+        async def capture(job, timings, mark, info, deadline=None):
+            captured.append(job.track)
+            frames = (1 << 24) if job.track in endless else 1024
+            form = {"codec": "flac", "sample_rate": 44100, "channels": 2, "bits": 16, "frames": frames, "md5": ""}
+            prefix, length = header(form)
+            job.format = {**form, "codec": "wav"}
+            job.size, job.header = len(prefix) + length, len(prefix)
+            job.path.write_bytes(prefix)
+            job.available = len(prefix)
+            job.first.set()
+            while job.track in endless and not finish[job.track].is_set():
+                with job.path.open("ab") as out:
+                    out.write(bytes(65536))
+                async with job.changed:
+                    job.available += 65536
+                    job.changed.notify_all()
+                await asyncio.sleep(0.005)
+        self.companion.capture = capture
+        self.companion.account = AsyncMock(
+            return_value={"session": {"entitlements": {"lossless_streaming": True}}})
+        return captured, finish
+
+    def queued(self, track):
+        """A preparation a /resolve still waits for, as the gapless preload of
+        the next track does while the playing one is captured."""
+        job = Job(track, 27, "ticket-" + track, self.companion.cache / (track + ".wav"))
+        job.resolving = 1
+        self.companion.jobs[(track, 27)] = job
+        self.companion.tickets[job.ticket] = job
+        job.task = asyncio.create_task(self.companion.prepare(job))
+        return job
+
+    async def ticket(self, track):
+        reply = json.loads((await self.companion.resolve({"track": track, "quality": 27})).text)
+        return reply["url"].split("/audio/")[1]
+
+    async def audio(self, ticket):
+        """The audio address on a server built as `run` builds it: unlike the
+        test server, it lets a request run on after its client gave up."""
+        if getattr(self, "served", None) is None:
+            app = web.Application()
+            app.router.add_get("/audio/{ticket}", self.companion.media)
+            runner = web.AppRunner(app, access_log=None, shutdown_timeout=1)
+            await runner.setup()
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            self.addAsyncCleanup(runner.cleanup)
+            self.served = "http://127.0.0.1:%d" % runner.addresses[0][1]
+        return f"{self.served}/audio/{ticket}"
+
+    async def read(self, session, ticket, start, size):
+        async with session.get(
+            await self.audio(ticket),
+            headers={"Range": f"bytes={start}-{start + size - 1}"},
+        ) as response:
+            self.assertEqual(response.status, 206)
+            return await response.read()
+
+    async def reader(self, ticket):
+        """Chilpa's ranged reader: a client of its own that reads a window at
+        a time and keeps its connection between them; it opens a track with
+        the windows at 0 and 512 KiB."""
+        session = ClientSession()
+        self.addAsyncCleanup(session.close)
+        await self.read(session, ticket, 0, 512 * 1024)
+        await self.read(session, ticket, 512 * 1024, 1024 * 1024)
+        return session
+
+    async def cast(self, ticket, start, size):
+        """Chilpa's casting reader: a connection per request, closed at once."""
+        async with ClientSession() as session:
+            return await self.read(session, ticket, start, size)
+
+    def cancelled(self):
+        return sorted((e["track"], e.get("superseded_by")) for e in self.events()
+                      if e["event"] == "preparation_cancelled")
+
+    @patch("companion.LEFT_SECONDS", 0.3)
+    async def test_next_takes_the_slot_from_the_track_it_left(self):
+        # Qobuz plays one stream per account, so one track is prepared at a
+        # time. Chilpa says a track was skipped only once the next one plays,
+        # and the next one cannot play while the left track keeps the slot.
+        captured, _ = self.slot_captures(endless={"1"})
+        first = await self.ticket("1")
+        playing = await self.reader(first)
+        left = self.companion.tickets[first]
+        # Next: Chilpa drops the left track's reader, then asks for the next.
+        await playing.close()
+        started = time.monotonic()
+        response = await asyncio.wait_for(self.companion.resolve({"track": "2", "quality": 27}), 5)
+        self.assertEqual(response.status, 200)
+        self.assertLess(time.monotonic() - started, 2, "the next track waited for the left one")
+        self.assertEqual(left.error, "Preparation cancelled")
+        self.assertEqual(captured, ["1", "2"])
+        self.assertEqual(self.cancelled(), [("1", "2")])
+
+    @patch("companion.LEFT_SECONDS", 0.3)
+    async def test_a_track_being_played_keeps_the_slot_between_its_windows(self):
+        # Chilpa reads a playing track one window at a time and asks for the
+        # next track 15 s in. Between two windows, and while it is paused or
+        # seeking, nothing reads it, but its reader keeps the connection.
+        captured, finish = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        reader = await self.reader(ticket)
+        playing = self.companion.tickets[ticket]
+        preload = self.queued("2")
+        await asyncio.sleep(1.5)
+        self.assertFalse(playing.finished.is_set(), "the playing track lost its slot")
+        await self.read(reader, ticket, 1536 * 1024, 2048 * 1024)
+        self.assertEqual(captured, ["1"])
+        finish["1"].set()
+        await asyncio.wait_for(preload.task, 2)
+        self.assertEqual((playing.error, preload.error), ("", ""))
+        self.assertEqual(captured, ["1", "2"])
+
+    @patch("companion.LEFT_SECONDS", 0.6)
+    async def test_a_reader_that_connects_again_keeps_the_slot(self):
+        # Chilpa's reader drops a connection that failed, or one idle for 15 s,
+        # and makes a new one for its next request, a quarter second later at
+        # most of the time.
+        captured, finish = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        reader = await self.reader(ticket)
+        playing = self.companion.tickets[ticket]
+        preload = self.queued("2")
+        for start in (1536, 3584):
+            await reader.close()
+            await asyncio.sleep(0.25)
+            reader = ClientSession()
+            self.addAsyncCleanup(reader.close)
+            await self.read(reader, ticket, start * 1024, 2048 * 1024)
+            await asyncio.sleep(0.7)
+        await asyncio.sleep(1)
+        self.assertFalse(playing.finished.is_set(), "the playing track lost its slot")
+        finish["1"].set()
+        await asyncio.wait_for(preload.task, 2)
+        self.assertEqual((playing.error, preload.error, captured), ("", "", ["1", "2"]))
+
+    @patch("companion.LEFT_SECONDS", 0.3)
+    async def test_a_track_read_by_casting_keeps_the_slot_as_before(self):
+        # Casting opens a connection per request: nothing tells a track it
+        # plays from one it left, so it keeps its turn as it always did.
+        captured, finish = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        playing = self.companion.tickets[ticket]
+        for start in range(0, 1024 * 1024, 256 * 1024):
+            await self.cast(ticket, start, 256 * 1024)
+        preload = self.queued("2")
+        await asyncio.sleep(1.5)
+        self.assertFalse(playing.finished.is_set(), "a cast track lost its slot")
+        finish["1"].set()
+        await asyncio.wait_for(preload.task, 2)
+        self.assertEqual((playing.error, preload.error, captured), ("", "", ["1", "2"]))
+
+    @patch("companion.LEFT_SECONDS", 0.3)
+    async def test_a_track_nobody_read_keeps_its_turn(self):
+        captured, finish = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        unread = self.companion.tickets[ticket]
+        preload = self.queued("2")
+        await asyncio.sleep(1.5)
+        self.assertFalse(unread.finished.is_set())
+        finish["1"].set()
+        await asyncio.wait_for(preload.task, 2)
+        self.assertEqual((unread.error, preload.error, captured), ("", "", ["1", "2"]))
+
+    @patch("companion.LEFT_SECONDS", 0.3)
+    async def test_a_track_that_gave_its_turn_away_serves_what_it_captured(self):
+        self.slot_captures(endless={"1"})
+        first = await self.ticket("1")
+        playing = await self.reader(first)
+        left = self.companion.tickets[first]
+        await playing.close()
+        await asyncio.wait_for(self.companion.resolve({"track": "2", "quality": 27}), 5)
+        self.assertEqual(left.error, "Preparation cancelled")
+        async with ClientSession() as late:
+            self.assertEqual(len(await self.read(late, first, 1024, 4096)), 4096)
+            async with late.get(
+                await self.audio(first),
+                headers={"Range": f"bytes={left.available}-{left.available + 4095}"},
+            ) as response:
+                self.assertEqual(response.status, 503)
+
+    @patch("companion.LEFT_SECONDS", 0.3)
+    async def test_a_reader_held_by_its_idle_connection_lets_go_on_next(self):
+        # A reader proves it keeps its connection by keeping it idle, even
+        # after a single request.
+        captured, _ = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        playing = ClientSession()
+        await self.read(playing, ticket, 0, 512 * 1024)
+        await asyncio.sleep(0.7)
+        await playing.close()
+        await asyncio.wait_for(self.companion.resolve({"track": "2", "quality": 27}), 5)
+        self.assertEqual(self.cancelled(), [("1", "2")])
+        self.assertEqual(captured, ["1", "2"])
+
+    async def test_a_track_opened_again_for_another_output_keeps_the_slot(self):
+        # A new output, mode or Previous drops the track's reader and opens
+        # it again, about a second later.
+        captured, finish = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        reader = await self.reader(ticket)
+        playing = self.companion.tickets[ticket]
+        preload = self.queued("2")
+        await reader.close()
+        await asyncio.sleep(1.8)
+        await self.reader(ticket)
+        await asyncio.sleep(0.5)
+        self.assertFalse(playing.finished.is_set(), "the track opened again lost its slot")
+        finish["1"].set()
+        await asyncio.wait_for(preload.task, 2)
+        self.assertEqual((playing.error, preload.error, captured), ("", "", ["1", "2"]))
+
+    @patch("companion.LEFT_SECONDS", 0.3)
+    async def test_a_request_its_reader_gave_up_does_not_take_the_slot(self):
+        # Chilpa gives up on a preload after 20 s; its request runs on in the
+        # helper. Nobody waits for that track, so the slot stays where it is.
+        captured, finish = self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        reader = await self.reader(ticket)
+        playing = self.companion.tickets[ticket]
+        preload = self.queued("2")
+        preload.resolving = 0
+        async with ClientSession() as gone:
+            asking = asyncio.create_task(gone.get(await self.audio(preload.ticket)))
+            await asyncio.sleep(0.2)
+            asking.cancel()
+            await asyncio.gather(asking, return_exceptions=True)
+        await asyncio.sleep(0.2)
+        self.assertEqual(preload.readers, 1, "the request given up on no longer runs")
+        await reader.close()
+        await asyncio.sleep(1.2)
+        self.assertFalse(playing.finished.is_set(), "a request nobody waits for took the slot")
+        finish["1"].set()
+        await asyncio.wait_for(preload.task, 2)
+        self.assertEqual((playing.error, captured), ("", ["1", "2"]))
+
+    async def stop(self, ticket):
+        response = await self.client.post(
+            "/stop", headers={"Authorization": "Bearer " + self.companion.key}, json={"ticket": ticket})
+        self.assertEqual(response.status, 200)
+
+    async def test_stop_spares_a_track_played_again(self):
+        # Next then Previous, or the same track twice in a row: Chilpa reports
+        # the first play stopped once the second one reads the same track.
+        self.slot_captures(endless={"1"})
+        ticket = await self.ticket("1")
+        first = await self.reader(ticket)
+        job = self.companion.tickets[ticket]
+        again = await self.reader(ticket)
+        await first.close()
+        await self.stop(ticket)
+        self.assertFalse(job.task.done(), "the track played again lost its capture")
+        await again.close()
+        await self.stop(ticket)
+        await asyncio.gather(job.task, return_exceptions=True)
+        self.assertEqual(job.error, "Preparation cancelled")
+
+    async def test_stop_does_not_cut_short_a_cancellation_under_way(self):
+        job = Job("42", 27, "new", self.companion.cache / "pending.wav")
+        cleanup = asyncio.Event()
+        async def slow_cleanup():
+            try:
+                await asyncio.sleep(100)
+            finally:
+                await asyncio.sleep(0.3)
+                cleanup.set()
+        job.task = asyncio.create_task(slow_cleanup())
+        self.companion.tickets["new"] = job
+        await asyncio.sleep(0)
+        job.task.cancel()
+        await asyncio.sleep(0.05)
+        await self.stop("new")
+        await asyncio.gather(job.task, return_exceptions=True)
+        self.assertTrue(cleanup.is_set(), "a second cancel cut the first one's cleanup short")
 
 
 if __name__ == "__main__":
