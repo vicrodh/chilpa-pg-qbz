@@ -101,6 +101,19 @@ impl Filters {
   }
 }
 
+/// A reference that opens a library view filtered to one membership, with
+/// no cursor, so it never goes stale.
+pub(crate) fn library_link(view: &str, membership: &str) -> String {
+  let selection = Selection {
+    view: view.into(),
+    filters: Filters { membership: membership.into(), ..Filters::default() },
+    order: if view == "awards" { Order::Title } else { Order::Added },
+    cursor: None,
+    generation: None,
+  };
+  selection.reference().unwrap_or_else(|_| format!("library:{view}"))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Selection {
   view: String,
@@ -993,6 +1006,7 @@ impl LibraryCatalog {
       reply["layout"] = json!("collection");
       reply["query_ref"] = json!(format!("library:{}", selection.view));
       reply["show_tabs"] = json!(selection.view == "all");
+      reply["kinds"] = json!(crate::library_sources::view_kinds(&selection.view));
       reply["filters"] = selection.filters.presented();
       if selection.view == "awards"
         && matches!(selection.filters.membership(), "favorites" | "followed")

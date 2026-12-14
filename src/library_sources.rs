@@ -6,6 +6,20 @@ use std::{
   time::{Duration, Instant},
 };
 
+/// The kinds of row a library view lists, whatever its filters.
+pub(crate) fn view_kinds(view: &str) -> &'static [&'static str] {
+  match view {
+    "all" => &["album", "track", "artist", "playlist", "label", "award"],
+    "playlists" => &["playlist"],
+    "tracks" => &["track"],
+    "albums" => &["album"],
+    "artists" => &["artist"],
+    "labels" => &["label"],
+    "awards" => &["award"],
+    _ => &[],
+  }
+}
+
 pub(crate) const LIBRARY_VIEWS: [(&str, &str, &str); 7] = [
   ("all", "All", "Todo"),
   ("playlists", "Playlists", "Playlists"),

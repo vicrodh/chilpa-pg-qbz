@@ -638,3 +638,25 @@ fn awards_default_to_catalog_title_order_and_expose_following_filter() {
     .iter()
     .any(|option| option["value"] == "followed"));
 }
+
+#[test]
+fn a_library_link_opens_its_view_with_its_membership() {
+  let selection = Selection::read(&json!({"ref": library_link("albums", "favorites")})).unwrap();
+  assert_eq!(selection.view, "albums");
+  assert_eq!(selection.filters.membership, "favorites");
+  assert!(selection.cursor.is_none() && selection.generation.is_none(), "a link never goes stale");
+  let artists = Selection::read(&json!({"ref": library_link("artists", "followed")})).unwrap();
+  assert_eq!((artists.view.as_str(), artists.filters.membership.as_str()), ("artists", "followed"));
+}
+
+#[test]
+fn every_library_view_names_its_kinds() {
+  use crate::library_sources::view_kinds;
+  assert_eq!(view_kinds("tracks"), ["track"]);
+  assert_eq!(view_kinds("albums"), ["album"]);
+  assert_eq!(view_kinds("playlists"), ["playlist"]);
+  assert!(view_kinds("all").len() > 1, "All lists every kind whatever its filter");
+  for (view, _, _) in crate::library_sources::LIBRARY_VIEWS {
+    assert!(!view_kinds(view).is_empty(), "{view}");
+  }
+}

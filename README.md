@@ -5,7 +5,7 @@ and a host-managed Firefox companion for sign-in and audio preparation. It has i
 own identity, `io.github.vicrodh.qbz`, and does not replace another Qobuz plugin.
 The package is named `pg-qbz`; the sidebar and search advertise it as Qobuz.
 
-Version 0.1.7 is a preview for Chilpa 0.1.3 and later, with managed desktop
+Version 0.1.8 is a preview for Chilpa 0.1.3 and later, with managed desktop
 companion support. Chilpa 0.1.2 and earlier cannot load this plugin. Download the
 package for your platform from [Releases](https://github.com/vicrodh/chilpa-pg-qbz/releases).
 Packages exist for Linux (x86_64 and arm64, glibc 2.36 or later), macOS (Apple
@@ -19,7 +19,7 @@ this plugin decrypts streams. Audible playback uses Chilpa's audio engine.
 
 Opening Qobuz pages, albums, artists, playlists or search prepares Firefox in the
 background. This moves browser startup ahead of Play without selecting an audio
-output or fetching a track. Firefox still closes after 45 seconds without further
+output or fetching a track. Firefox still closes after two minutes without further
 browsing or audio preparation. Playing immediately from a cold browser still
 requires startup; service latency and the bounded stream retry remain.
 
@@ -32,8 +32,8 @@ audio is exposed to Chilpa. Complete PCM is also checked against the FLAC checks
 ## Setup
 
 1. Install the package for your system and processor, for example
-   `pg-qbz-0.1.7-linux-x86_64.zip`, `pg-qbz-0.1.7-macos-aarch64.zip` or
-   `pg-qbz-0.1.7-windows-x86_64.zip`, in a Chilpa build with the desktop companion
+   `pg-qbz-0.1.8-linux-x86_64.zip`, `pg-qbz-0.1.8-macos-aarch64.zip` or
+   `pg-qbz-0.1.8-windows-x86_64.zip`, in a Chilpa build with the desktop companion
    contract. Approve the displayed permissions, including the desktop helper.
 2. Open Qobuz settings. Chilpa starts the bundled helper and detects Firefox. If
    Firefox is missing, choose its installation using the native file picker.
@@ -78,7 +78,7 @@ control is a separate host feature and is not supplied by this plugin.
 
 Preparation is bounded: two tracks, 2 GiB total cache, 1 GiB PCM and 480 MiB captured
 compressed data per track, three minutes per preparation. Long recordings that
-exceed these budgets fail. Firefox closes after 45 seconds without preparation
+exceed these budgets fail. Firefox closes after two minutes without preparation
 and is restarted when needed. Its first startup can delay playback.
 
 ## Accounts and privacy
@@ -134,7 +134,8 @@ See `compatibility.json` for reviewed SDK/host pins and the validation matrix.
 Linux, macOS and Windows have preview packages. The macOS package
 passed the RPC and managed-helper checks, including Firefox and FFmpeg detection
 and shutdown. Sign-in and playback on macOS were validated with 0.1.4; 0.1.5 to
-0.1.7 change no macOS-specific code path.
+0.1.8 change no macOS-specific code path. The 0.1.8 capture changes run on every
+platform; their playback was checked on Linux.
 Build the macOS helper in a Python 3.14 virtual environment:
 `python3 -m venv .venv`, `.venv/bin/pip install -r browser/requirements.txt pyinstaller==6.19.0`
 and `.venv/bin/python tools/build-browser`, then the commands above. On Windows,
