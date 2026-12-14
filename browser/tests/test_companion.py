@@ -284,6 +284,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.companion.capture = capture
         return prefix, served
 
+    @unittest.skipIf(sys.platform == "win32", "the stand-in decoder is a POSIX shell script running cat")
     async def test_a_retry_that_decodes_other_audio_ends_instead_of_hanging(self):
         """The real capture, with `cat` for FFmpeg: once the collector stops on a
         difference, nothing reads FFmpeg's output, and feeding it must not wait."""
