@@ -865,7 +865,7 @@
   },
   "package_name": "pg-qbz",
   "source_name": "Qobuz",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "validation_pending": false,
   "manifest_only_revision": {
     "original_tested_zip_sha256": "80d256ea96bb32feaf6a52511c5852acb138790ec566fe7999c4f90669edd3ce",
@@ -1037,6 +1037,24 @@
     ],
     "pending": [
       "macOS and Windows 0.1.8 packages are built and loaded in Chilpa 0.1.4 by CI; sign-in and playback were not repeated on them."
+    ]
+  },
+  "release_0_1_9": {
+    "source_tree": "0117815e309695c76fe04a11af9cc5777bd9b22f",
+    "changes": [
+      "After Next, the track left behind no longer keeps the single preparation slot until its capture ends. Chilpa reads a track through a client that keeps its connection open between windows, paused or not, and drops it with the track: a track read by such a client whose connections have been closed for 3 s, with no reader and no /resolve, gives its capture up once another track is waited for by a /resolve or a request on an open connection.",
+      "Casting, which opens a connection per request, and a track nobody read keep their turn as in 0.1.8; a request whose reader gave up no longer counts as waiting.",
+      "/stop spares a track whose connection is still open (the same track played again after Previous, or twice in a row) and a cancellation already under way.",
+      "A track that gave its turn away still serves the audio it captured."
+    ],
+    "checks": [
+      "Owner smoke on Linux x86_64 with the test package built from the same tree (ZIP 0ce43217…, the 0.1.8 package with only the helper rebuilt), installed in the owner's profile.",
+      "Two Next presses during a capture opened the next track in 7.2 s and 8.6 s, against 28 to 53 s of waiting for the slot alone with 0.1.8; a Next to a track already prepared opened in 45 ms; the gapless preload kept waiting for the playing track's capture.",
+      "Helper tests: 70 of 70, five runs in a row, on the server run() builds; the Next test times out against 0.1.8."
+    ],
+    "pending": [
+      "macOS and Windows 0.1.9 packages are built and loaded in Chilpa 0.1.4 by CI; sign-in and playback were not repeated on them.",
+      "Chilpa sends purpose play for every track.resolve, preloads included; a host that marks preloads would let the helper hand the slot over without the 3 s wait."
     ]
   }
 }

@@ -34,6 +34,19 @@ IDLE_BROWSER_SECONDS = 120
 CAPTURE_ATTEMPTS = 3
 # Seconds without a byte from the player before a capture counts as stalled.
 STALL_SECONDS = 20
+# Qobuz plays one stream per account, so one track is prepared at a time, and a
+# track Chilpa let go of gives its turn to one somebody waits for
+# (Companion.left). Chilpa reads a track through a client of its own that keeps
+# its connection open between windows, paused or not, and drops it with the
+# track. A connection that stayed open and idle this long, or carried a second
+# request, is such a client's: casting opens one per request and closes it at
+# once.
+HELD_SECONDS = 0.5
+# All of a held track's connections closed this long: its reader is gone.
+# Chilpa asks for a window again within a second, and opens a track again for
+# another output or mode in about as long.
+LEFT_SECONDS = 3
+LINK_CHECK_SECONDS = 0.1
 PLAYBACK_LOG_LIMIT = 256 * 1024
 # Failures a second capture of the same track cannot change.
 FINAL_CAPTURE_ERRORS = {
@@ -71,6 +84,14 @@ async def feed(process, collector, chunk):
 
 
 @dataclass
+class Link:
+    """One connection that asked for a track's audio."""
+    requests: int = 0
+    busy: int = 0
+    idle_since: float = 0.0
+
+
+@dataclass
 class Job:
     track: str
     quality: int
@@ -86,6 +107,15 @@ class Job:
     task: asyncio.Task | None = None
     size: int = 0
     readers: int = 0
+    # /resolve requests waiting for this track's first audio.
+    resolving: int = 0
+    # Open connections that asked for this track's audio: transport -> Link.
+    links: dict = field(default_factory=dict)
+    # Whether a client that keeps its connection has read it.
+    held: bool = False
+    # When its last connection closed.
+    unlinked: float = 0.0
+    superseded_by: str = ""
     available: int = 0
     header: int = 0
     attempt: int = 0
@@ -120,6 +150,7 @@ class Companion:
         self.jobs = {}
         self.tickets = {}
         self.preparing = asyncio.Semaphore(1)
+        self.holder = None
         self.ui_key = secrets.token_urlsafe(24)
         self.last_error = ""
         self.last_error_code = ""
@@ -217,7 +248,11 @@ class Companion:
                 job = self.tickets.get(str(body.get("ticket", "")))
                 if job and not job.finished.is_set() and job.task:
                     await asyncio.sleep(0.2)
-                    if not job.readers:
+                    # A connection still open is a reader that holds the track:
+                    # the same track played again (Previous, or twice in a row)
+                    # keeps it. A second cancel would cut short the first one's
+                    # cleanup.
+                    if not self.wanted(job) and not self.linked(job) and not job.task.cancelling():
                         job.task.cancel()
                 return web.json_response({"accepted": True})
             if request.path == "/open":
@@ -337,10 +372,13 @@ class Companion:
             self.tickets[ticket] = job
             job.task = asyncio.create_task(self.prepare(job))
         job.created = time.monotonic()
+        job.resolving += 1
         try:
             await asyncio.wait_for(job.first.wait(), 17)
         except asyncio.TimeoutError:
             pass
+        finally:
+            job.resolving -= 1
         if job.error:
             return web.json_response(
                 {"code": job.error_code, "error": job.error}, status=502
@@ -353,6 +391,92 @@ class Companion:
                 "preview": False,
             }
         )
+
+    @staticmethod
+    def wanted(job):
+        """Whether a reader is reading `job` or a /resolve waits for it."""
+        return job.readers > 0 or job.resolving > 0
+
+    @staticmethod
+    def waiting(job):
+        """Whether somebody waits for `job`: a /resolve, or a request on a
+        connection still open. A reader that gave up leaves its request
+        running until it fails to write."""
+        return job.resolving > 0 or any(
+            link.busy and not transport.is_closing() for transport, link in job.links.items()
+        )
+
+    @staticmethod
+    def linked(job):
+        return any(not transport.is_closing() for transport in job.links)
+
+    def link(self, job, transport):
+        """Counts a request for `job`'s audio on its connection."""
+        link = job.links.get(transport)
+        if link is None:
+            for closed in [other for other in job.links if other.is_closing()]:
+                del job.links[closed]
+                job.unlinked = time.monotonic()
+            # A new connection may be another client's, casting's after a
+            # track moved to a renderer: it proves itself held again.
+            job.held = False
+            link = job.links[transport] = Link()
+        link.requests += 1
+        link.busy += 1
+        if link.requests > 1:
+            job.held = True
+        return link
+
+    def unlink(self, link):
+        link.busy -= 1
+        if not link.busy:
+            link.idle_since = time.monotonic()
+
+    def look(self, job):
+        """Notes which of `job`'s connections closed and whether one is held."""
+        now = time.monotonic()
+        for transport, link in list(job.links.items()):
+            if transport.is_closing():
+                del job.links[transport]
+                job.unlinked = now
+            elif not link.busy and now - link.idle_since >= HELD_SECONDS:
+                job.held = True
+
+    async def watch(self, job):
+        while True:
+            self.look(job)
+            await asyncio.sleep(LINK_CHECK_SECONDS)
+
+    def left(self, job):
+        """Whether Chilpa let go of `job`, so that its preparation may give its
+        turn to a track somebody waits for. Chilpa reads a playing track one
+        window at a time, with no request between two windows, but it keeps
+        the connection open until it drops the track. Only a track read by
+        such a client can be left: any other keeps its turn, as before."""
+        if job.finished.is_set() or self.wanted(job) or not job.held:
+            return False
+        self.look(job)
+        return not job.links and time.monotonic() - job.unlinked >= LEFT_SECONDS
+
+    async def claim_slot(self, job):
+        """While `job` waits for the slot: Next leaves a track whose capture
+        keeps the slot, and Chilpa says it was skipped only once the next track
+        plays, which this slot blocks. A track left behind gives way to one
+        somebody waits for."""
+        while True:
+            await asyncio.sleep(LINK_CHECK_SECONDS)
+            holder = self.holder
+            if (
+                holder is not None
+                and holder is not job
+                and self.waiting(job)
+                and holder.task is not None
+                and not holder.task.done()
+                and not holder.task.cancelling()
+                and self.left(holder)
+            ):
+                holder.superseded_by = job.track
+                holder.task.cancel()
 
     def record(self, event):
         """One line per preparation event: on stderr, and in a small log beside the
@@ -566,8 +690,12 @@ class Companion:
         def mark(stage):
             timings.setdefault(stage, round((time.monotonic() - job.created) * 1000))
         attempts = []
+        watch = asyncio.create_task(self.watch(job))
+        claim = asyncio.create_task(self.claim_slot(job))
         try:
             async with self.preparing:
+                claim.cancel()
+                self.holder = job
                 mark("preparation_slot")
                 # The three minutes are the track's, whatever the attempts.
                 deadline = time.monotonic() + 180
@@ -606,7 +734,10 @@ class Companion:
                 )
         except asyncio.CancelledError:
             job.error = "Preparation cancelled"
-            self.record({"event": "preparation_cancelled", "track": job.track, "served": job.available, "size": job.size})
+            event = {"event": "preparation_cancelled", "track": job.track, "served": job.available, "size": job.size}
+            if job.superseded_by:
+                event["superseded_by"] = job.superseded_by
+            self.record(event)
             raise
         except Exception as error:
             if isinstance(error, BrowserPageOperationError) and len(self.metrics["page_errors"]) < 8:
@@ -638,6 +769,10 @@ class Companion:
             self.last_error = job.error
             self.last_error_code = job.error_code
         finally:
+            watch.cancel()
+            claim.cancel()
+            if self.holder is job:
+                self.holder = None
             job.first.set()
             job.finished.set()
             async with job.changed:
@@ -660,12 +795,17 @@ class Companion:
         if not job or time.monotonic() - job.created > 3600:
             return web.Response(status=404)
         job.readers += 1
+        transport = request.transport
+        link = self.link(job, transport) if transport is not None else None
+        # A track that gave its turn away still has what it captured: a reader
+        # wrongly taken for gone hears it up to there.
+        failed = lambda: job.error and not job.superseded_by
         try:
             try:
                 await asyncio.wait_for(job.first.wait(), 60)
             except asyncio.TimeoutError:
                 return web.Response(status=503)
-            if job.error:
+            if failed():
                 return web.Response(status=502)
             size = job.size
             start = 0
@@ -703,7 +843,7 @@ class Companion:
                         if job.attempt == attempt or job.finished.is_set():
                             raise
                         attempt = job.attempt
-                if job.error or job.available <= position:
+                if failed() or job.available <= position:
                     raise RuntimeError("Audio preparation ended before this range")
 
             try:
@@ -748,6 +888,8 @@ class Companion:
             raise
         finally:
             job.readers -= 1
+            if link is not None:
+                self.unlink(link)
 
     async def ui(self, request):
         if not hmac.compare_digest(request.match_info["key"], self.ui_key):
