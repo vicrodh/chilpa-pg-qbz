@@ -158,6 +158,9 @@ class Setup:
 
     async def login(self):
         companion = self.companion
+        # The waiting loop tolerates an outage like any failure it retries; it is
+        # reported only if the loop ends without an account right after one.
+        outage = None
         try:
             async with asyncio.timeout(600):
                 if companion.idle_task:
@@ -174,10 +177,13 @@ class Setup:
                     try:
                         await companion.account(refresh=True)
                         break
-                    except BrowserQobuzOutage:
-                        raise
-                    except RuntimeError:
+                    except BrowserQobuzOutage as error:
+                        outage = error
                         await asyncio.sleep(1.5)
+                    except RuntimeError:
+                        outage = None
+                        await asyncio.sleep(1.5)
+                outage = None
                 await companion.browser.remember_session()
                 companion.last_error = ""
                 companion.last_error_code = ""
@@ -193,16 +199,18 @@ class Setup:
                 self.phase = "verify"
         except asyncio.CancelledError:
             raise
-        except BrowserQobuzOutage as error:
+        except (RuntimeError, TimeoutError, OSError) as error:
+            if not isinstance(error, BrowserQobuzOutage):
+                error = outage
             self.phase = "login"
-            self.problem = str(error)
-            self.problem_code = "qobuz_outage"
-            self.problem_status = error.status
-        except (RuntimeError, TimeoutError, OSError):
-            self.phase = "login"
-            self.problem = "Sign-in did not complete. Try again in Firefox."
-            self.problem_code = ""
-            self.problem_status = 0
+            if error:
+                self.problem = str(error)
+                self.problem_code = "qobuz_outage"
+                self.problem_status = error.status
+            else:
+                self.problem = "Sign-in did not complete. Try again in Firefox."
+                self.problem_code = ""
+                self.problem_status = 0
         finally:
             async with companion.browser_lock:
                 if companion.browser:
