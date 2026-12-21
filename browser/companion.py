@@ -779,11 +779,13 @@ class Companion:
                     try:
                         await self.capture(job, timings, mark, info, deadline)
                         break
-                    except (asyncio.CancelledError, BrowserSessionExpired, BrowserQobuzOutage):
+                    except (asyncio.CancelledError, BrowserSessionExpired):
                         raise
                     except Exception as error:
                         info["error"] = str(error)
                         info["type"] = type(error).__name__
+                        # An outage gets the same attempts as the failure it explains;
+                        # only the last attempt's failure is reported.
                         retry = attempt < CAPTURE_ATTEMPTS and str(error) not in FINAL_CAPTURE_ERRORS
                         self.record({"event": "capture_failed", "track": job.track, "quality": job.quality,
                                      "served": job.available, "size": job.size, "retry": retry, **info})

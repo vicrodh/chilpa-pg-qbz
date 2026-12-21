@@ -13,7 +13,7 @@ from unittest.mock import patch, AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
-from companion import Companion, Job
+from companion import CAPTURE_ATTEMPTS, Companion, Job
 from driver import BrowserQobuzOutage, BrowserSessionExpired
 from launch import command, normalize, storage_paths
 from pcm import header
@@ -818,20 +818,42 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.companion.last_error_code, "qobuz_outage")
         self.assertEqual(self.companion.last_error_status, 502)
 
-    async def test_qobuz_outage_fails_fast_without_retrying_or_logging_out(self):
+    async def test_a_passing_qobuz_outage_is_retried_and_the_track_plays(self):
+        self.companion.setup = SimpleNamespace(phase="ready", cancel=AsyncMock(), settled=AsyncMock())
+        self.companion.session = {"fixture": True}
+        self.companion.capture = AsyncMock(side_effect=[BrowserQobuzOutage(503), None])
+        job = Job("42", 27, "fixture", self.companion.cache / "fixture.wav")
+        await self.companion.prepare(job)
+        self.assertEqual(self.companion.capture.await_count, 2)
+        self.assertEqual(job.error, "")
+        self.assertEqual(job.error_code, "")
+        self.assertEqual(self.companion.last_error_code, "")
+
+    async def test_a_persistent_qobuz_outage_is_reported_after_the_usual_attempts(self):
         self.companion.setup = SimpleNamespace(phase="ready", cancel=AsyncMock(), settled=AsyncMock())
         self.companion.session = {"fixture": True}
         self.companion.capture = AsyncMock(side_effect=BrowserQobuzOutage(503))
         job = Job("42", 27, "fixture", self.companion.cache / "fixture.wav")
         await self.companion.prepare(job)
-        self.companion.capture.assert_awaited_once()
+        self.assertEqual(self.companion.capture.await_count, CAPTURE_ATTEMPTS)
         self.assertTrue(job.first.is_set())
         self.assertTrue(job.finished.is_set())
         self.assertEqual(job.error_code, "qobuz_outage")
         self.assertEqual(job.error_status, 503)
         self.assertEqual(self.companion.setup.phase, "ready")
+        self.assertEqual(self.companion.session, {"fixture": True})
         self.assertEqual(self.companion.last_error_code, "qobuz_outage")
         self.assertEqual(self.companion.last_error_status, 503)
+
+    async def test_an_earlier_outage_is_not_reported_when_the_last_attempt_failed_otherwise(self):
+        self.companion.setup = SimpleNamespace(phase="ready", cancel=AsyncMock(), settled=AsyncMock())
+        stalled = RuntimeError("The player stopped delivering media")
+        self.companion.capture = AsyncMock(side_effect=[BrowserQobuzOutage(503), stalled, stalled])
+        job = Job("42", 27, "fixture", self.companion.cache / "fixture.wav")
+        await self.companion.prepare(job)
+        self.assertEqual(self.companion.capture.await_count, CAPTURE_ATTEMPTS)
+        self.assertEqual(job.error_code, "capture_stalled")
+        self.assertEqual(job.error_status, 0)
 
     async def test_stop_does_not_cut_short_a_cancellation_under_way(self):
         job = Job("42", 27, "new", self.companion.cache / "pending.wav")

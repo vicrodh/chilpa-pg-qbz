@@ -371,11 +371,12 @@ class Browser:
                             mismatched_stream = True
                             break
                     return value
-                self._raise_if_outage(include_requests=True)
                 await asyncio.sleep(0.1)
-        self._raise_if_outage(include_requests=True)
         if mismatched_stream:
             raise RuntimeError("The browser returned an incomplete preview")
+        # A 5xx seen during the last attempt explains the missing media; one
+        # seen only in an earlier attempt does not.
+        self._raise_if_outage(include_requests=True)
         raise RuntimeError("The player delivered no initial media after one retry")
 
     async def close(self):

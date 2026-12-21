@@ -405,21 +405,41 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status, 503)
         self.assertNotIn("secret", str(caught.exception))
 
-    async def test_start_capture_fails_fast_when_qobuz_subrequest_returns_502(self):
+    def _subrequest_5xx(self, browser, status, url="https://www.qobuz.com/api.json/0.2/track/getFileUrl"):
+        browser._observe_event({
+            "type": "event",
+            "method": "network.responseCompleted",
+            "params": {"context": "ctx-1", "navigation": None, "response": {"url": url, "status": status}},
+        })
+
+    async def test_a_passing_subrequest_5xx_does_not_stop_the_capture(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        empty = json.dumps({"data": "", "error": "", "format": None})
+        first = {"data": "AQID", "format": {"bits": 24}, "error": ""}
+        drains = [empty, json.dumps(first)]
+        async def evaluate(expression, **_):
+            if "drain()" in expression:
+                if len(drains) == 2:
+                    self._subrequest_5xx(browser, 503)
+                return drains.pop(0)
+            if expression == "window.__relay.localSelected()":
+                return True
+            return None
+        browser.evaluate = AsyncMock(side_effect=evaluate)
+        browser.reset_player = AsyncMock()
+        browser.local = AsyncMock()
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            self.assertEqual(await browser.start_capture("42", 27), first)
+        browser.reset_player.assert_not_awaited()
+
+    async def test_persistent_subrequest_5xx_reports_the_outage_after_the_same_retry(self):
         browser = Browser(self.root, "fixture")
         browser.context = "ctx-1"
         empty = json.dumps({"data": "", "error": "", "format": None})
         async def evaluate(expression, **_):
             if "drain()" in expression:
-                browser._observe_event({
-                    "type": "event",
-                    "method": "network.responseCompleted",
-                    "params": {
-                        "context": "ctx-1",
-                        "navigation": None,
-                        "response": {"url": "https://www.qobuz.com/api.json/0.2/track/getFileUrl", "status": 502},
-                    },
-                })
+                self._subrequest_5xx(browser, 503)
                 return empty
             if expression == "window.__relay.localSelected()":
                 return True
@@ -427,10 +447,35 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         browser.evaluate = AsyncMock(side_effect=evaluate)
         browser.reset_player = AsyncMock()
         browser.local = AsyncMock()
-        with self.assertRaises(BrowserQobuzOutage) as caught:
-            await browser.start_capture("42", 27)
-        self.assertEqual(caught.exception.status, 502)
-        browser.reset_player.assert_not_awaited()
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaises(BrowserQobuzOutage) as caught:
+                await browser.start_capture("42", 27)
+        self.assertEqual(caught.exception.status, 503)
+        # The same budget as an empty capture without any 5xx: one retry.
+        browser.reset_player.assert_awaited_once()
+        self.assertEqual(browser.evaluate.await_count, 244)
+
+    async def test_a_5xx_only_in_an_earlier_attempt_is_not_reported_as_an_outage(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        empty = json.dumps({"data": "", "error": "", "format": None})
+        retried = []
+        async def evaluate(expression, **_):
+            if "drain()" in expression and not retried:
+                self._subrequest_5xx(browser, 502)
+            if "drain()" in expression:
+                return empty
+            if expression == "window.__relay.localSelected()":
+                return True
+            return None
+        browser.evaluate = AsyncMock(side_effect=evaluate)
+        browser.reset_player = AsyncMock(side_effect=lambda: retried.append(True))
+        browser.local = AsyncMock()
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaises(RuntimeError) as caught:
+                await browser.start_capture("42", 27)
+        self.assertNotIsInstance(caught.exception, BrowserQobuzOutage)
+        self.assertEqual(str(caught.exception), "The player delivered no initial media after one retry")
 
     async def test_login_reports_qobuz_outage_cleanly_in_setup_snapshot(self):
         browser = SimpleNamespace(process=SimpleNamespace(returncode=None), close=AsyncMock(), remember_session=AsyncMock())
