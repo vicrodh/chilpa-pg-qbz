@@ -72,6 +72,7 @@ class Browser:
         self.context = None
         self.navigation_outage = None
         self.request_outage = None
+        self.api_outage = None
 
     def _observe_event(self, frame):
         if frame.get("type") != "event" or frame.get("method") != "network.responseCompleted":
@@ -91,11 +92,30 @@ class Browser:
             if params.get("navigation") is not None:
                 self.navigation_outage = status
             self.request_outage = status
+            if urlsplit(str(url)).path.startswith("/api.json/"):
+                self.api_outage = status
 
     def _raise_if_outage(self, *, include_requests=False):
         status = self.navigation_outage or (self.request_outage if include_requests else None)
         if status:
             raise BrowserQobuzOutage(status)
+
+    def _forget_requests(self):
+        self.request_outage = None
+        self.api_outage = None
+
+    async def _not_ready(self, unloaded):
+        """Why the page did not become ready. A page that failed to load is an
+        outage. A loaded player without a session is an expired session, unless
+        the API itself answered 5xx meanwhile: then it could not say. Anything
+        else is an outage if one was seen, or `unloaded`."""
+        self._raise_if_outage()
+        if await self.evaluate("!!window.__zbq?.ready() && !window.__relay?.ready()"):
+            if self.api_outage:
+                raise BrowserQobuzOutage(self.api_outage)
+            raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
+        self._raise_if_outage(include_requests=True)
+        raise unloaded
 
     async def command(self, method, params):
         async with self.lock:
@@ -225,7 +245,7 @@ class Browser:
         )
         await self.command("script.addPreloadScript", {"functionDeclaration": code})
         self.navigation_outage = None
-        self.request_outage = None
+        self._forget_requests()
         await self.command(
             "browsingContext.navigate",
             {
@@ -247,7 +267,7 @@ class Browser:
         # A stopped MSE stream may retain only media fragments, without its init
         # segment. Each preparation starts with a fresh page and capture hooks.
         self.navigation_outage = None
-        self.request_outage = None
+        self._forget_requests()
         await self.command(
             "browsingContext.navigate",
             {
@@ -266,10 +286,7 @@ class Browser:
                 return
             self._raise_if_outage()
             await asyncio.sleep(0.1)
-        self._raise_if_outage(include_requests=True)
-        if await self.evaluate("!!window.__zbq?.ready() && !window.__relay?.ready()"):
-            raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
-        raise RuntimeError("Firefox player did not become ready")
+        await self._not_ready(RuntimeError("Firefox player did not become ready"))
 
     async def account(self):
         self._raise_if_outage()
@@ -279,9 +296,8 @@ class Browser:
             self._raise_if_outage()
             await asyncio.sleep(0.1)
         else:
-            self._raise_if_outage(include_requests=True)
-            raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
-        self.request_outage = None
+            await self._not_ready(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
+        self._forget_requests()
         try:
             return json.loads(
                 await self.evaluate(
@@ -289,7 +305,9 @@ class Browser:
                 )
             )
         except BrowserPageOperationError:
-            self._raise_if_outage(include_requests=True)
+            # Only the API answering 5xx explains a failed account check.
+            if self.api_outage:
+                raise BrowserQobuzOutage(self.api_outage)
             raise
 
     async def remember_session(self):
@@ -306,7 +324,7 @@ class Browser:
 
     async def prepare_capture(self, track, quality, *, metadata=None):
         try:
-            self.request_outage = None
+            self._forget_requests()
             already_started = metadata is None
             if metadata is None:
                 try:
@@ -316,7 +334,8 @@ class Browser:
                         user_activation=True,
                     ))
                 except BrowserPageOperationError:
-                    self._raise_if_outage(include_requests=True)
+                    if self.api_outage:
+                        raise BrowserQobuzOutage(self.api_outage)
                     raise
             if not metadata.get("available"):
                 raise RuntimeError("This track is not available for full streaming")
@@ -339,9 +358,8 @@ class Browser:
             if attempt:
                 await self.reset_player()
                 await self.local()
-                self.request_outage = None
             if attempt or not already_started:
-                self.request_outage = None
+                self._forget_requests()
                 await self.evaluate("window.__relay.begin(" + json.dumps(track) + "," + str(quality) + ")", user_activation=True)
                 # The official local player can restore the previous queue position.
                 # Capture a new track from its beginning, including repeated plays.

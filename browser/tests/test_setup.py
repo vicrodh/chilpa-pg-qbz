@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from setup import Setup
-from driver import Browser, BrowserPageOperationError, BrowserQobuzOutage
+from driver import Browser, BrowserPageOperationError, BrowserQobuzOutage, BrowserSessionExpired
 
 
 class SetupTests(unittest.IsolatedAsyncioTestCase):
@@ -529,3 +529,45 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.setup.problem, "Sign-in did not complete. Try again in Firefox.")
         self.assertEqual(self.setup.problem_code, "")
         self.assertEqual(self.setup.problem_status, 0)
+
+    def _player_without_session(self, browser):
+        """The official player loaded, but no signed-in account in it."""
+        async def evaluate(expression, **_):
+            return "__zbq?.ready() &&" in expression
+        browser.evaluate = AsyncMock(side_effect=evaluate)
+
+    async def test_an_expired_session_is_reported_as_expired_despite_a_passing_5xx(self):
+        for operation in ("wait_ready", "account"):
+            with self.subTest(operation=operation):
+                browser = Browser(self.root, "fixture")
+                browser.context = "ctx-1"
+                self._subrequest_5xx(browser, 503, "https://static.qobuz.com/js/app.js")
+                self._player_without_session(browser)
+                with patch("driver.asyncio.sleep", new=AsyncMock()):
+                    with self.assertRaises(BrowserSessionExpired):
+                        await getattr(browser, operation)()
+
+    async def test_an_api_5xx_on_a_player_without_session_is_an_outage(self):
+        for operation in ("wait_ready", "account"):
+            with self.subTest(operation=operation):
+                browser = Browser(self.root, "fixture")
+                browser.context = "ctx-1"
+                self._subrequest_5xx(browser, 504, "https://www.qobuz.com/api.json/0.2/user/login")
+                self._player_without_session(browser)
+                with patch("driver.asyncio.sleep", new=AsyncMock()):
+                    with self.assertRaises(BrowserQobuzOutage) as caught:
+                        await getattr(browser, operation)()
+                self.assertEqual(caught.exception.status, 504)
+
+    async def test_an_account_page_error_is_not_blamed_on_a_passing_static_5xx(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        async def evaluate(expression, **_):
+            if "__relay.account()" in expression:
+                self._subrequest_5xx(browser, 502, "https://static.qobuz.com/img/cover.jpg")
+                raise BrowserPageOperationError(expression, {"text": "Error: Firefox account validation failed"})
+            return True
+        browser.evaluate = AsyncMock(side_effect=evaluate)
+        with self.assertRaises(BrowserPageOperationError) as caught:
+            await browser.account()
+        self.assertNotIsInstance(caught.exception, BrowserQobuzOutage)
