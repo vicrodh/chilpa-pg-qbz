@@ -156,7 +156,8 @@ impl Magazine {
     .unwrap_or_else(|_| Err(RpcFault::new(-32000, "Magazine did not respond in time")));
     match fetched {
       Ok(page) => Ok(page),
-      Err(error) => {
+      Err(mut error) => {
+        error.localize(language == "es");
         if let Some((mut page, _)) = cached.filter(|_| previous_store == account.store()) {
           page["stale"] = true.into();
           page["error"] = error_text(&error.message).into();

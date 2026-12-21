@@ -225,6 +225,15 @@ assert.equal(context.window.__relay.rememberSession(), false);
 console.log('Browser session retention uses official storage and omits transient state');
 
 (async () => {
+  const originalMetadata = context.window.__relay.metadata;
+  store.getState = () => ({user: {token: 'fixture-token'}});
+  for (const status of [502, 503, 504]) {
+    context.fetch = async () => ({ok: false, status});
+    await assert.rejects(() => context.window.__relay.account(), new RegExp(`QobuzOutage:${status}`));
+    await assert.rejects(() => originalMetadata.call(context.window.__relay, '42'), new RegExp(`QobuzOutage:${status}`));
+  }
+  console.log('Account and metadata fetches classify Qobuz 502/503/504 outages');
+
   const events = [];
   let completeMetadata;
   const metadata = new Promise(resolve => { completeMetadata = resolve; });

@@ -41,7 +41,13 @@ impl QobuzClient {
     if let Some(language) = language {
       params.push(("language", language.to_string()));
     }
-    let response = self.signed_get_auth(&url, "tracklyricsUrl", &params).await?;
+    let response = self
+      .http()?
+      .get(&url)
+      .headers(self.authenticated_headers().await?)
+      .query(&params)
+      .send()
+      .await?;
     let status = response.status().as_u16();
     let retry_after = response
       .headers()

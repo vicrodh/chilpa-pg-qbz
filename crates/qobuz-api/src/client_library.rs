@@ -22,6 +22,9 @@ impl QobuzClient {
     // instead of the real 403 (issue #637).
     self.note_forbidden_status(status);
     if !status.is_success() {
+      if status.is_server_error() {
+        return Err(ApiError::ServerError(status.as_u16()));
+      }
       let preview = body_preview(http_response).await;
       if status == StatusCode::FORBIDDEN {
         log::warn!("get_favorites({}) 403{}", fav_type, preview);
@@ -98,7 +101,11 @@ impl QobuzClient {
       .query(&[("query", query), ("limit", &limit_str), ("offset", &offset_str)])
       .send()
       .await?;
-    log::debug!("[API] search_playlists status={}", http_response.status());
+    let status = http_response.status();
+    log::debug!("[API] search_playlists status={}", status);
+    if status.is_server_error() {
+      return Err(ApiError::ServerError(status.as_u16()));
+    }
     let response: Value = http_response.json().await?;
 
     let playlists = response

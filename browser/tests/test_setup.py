@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from setup import Setup
-from driver import Browser, BrowserPageOperationError
+from driver import Browser, BrowserPageOperationError, BrowserQobuzOutage
 
 
 class SetupTests(unittest.IsolatedAsyncioTestCase):
@@ -334,3 +334,115 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.setup.phase, "login")
         self.assertTrue(self.setup.problem)
         self.assertEqual(browser.close.await_count, 2)
+
+    async def test_qobuz_outage_events_fail_fast_without_blaming_session(self):
+        for status in (502, 503, 504):
+            with self.subTest(status=status):
+                browser = Browser(self.root, "fixture")
+                browser.context = "ctx-1"
+                browser._observe_event({
+                    "type": "event",
+                    "method": "network.responseCompleted",
+                    "params": {
+                        "context": "ctx-1",
+                        "navigation": "nav-1",
+                        "response": {"url": "https://play.qobuz.com/", "status": status},
+                    },
+                })
+                browser.evaluate = AsyncMock(return_value=False)
+                with self.assertRaises(BrowserQobuzOutage) as caught:
+                    await browser.account()
+                self.assertEqual(caught.exception.status, status)
+                browser.evaluate.assert_not_awaited()
+                with self.assertRaises(BrowserQobuzOutage) as caught:
+                    await browser.wait_ready()
+                self.assertEqual(caught.exception.status, status)
+
+    async def test_non_qobuz_502_is_ignored_and_200_clears_navigation_outage(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        browser._observe_event({
+            "type": "event",
+            "method": "network.responseCompleted",
+            "params": {
+                "context": "ctx-1",
+                "navigation": None,
+                "response": {"url": "https://analytics.example.invalid/ping", "status": 502},
+            },
+        })
+        self.assertIsNone(browser.navigation_outage)
+        self.assertIsNone(browser.request_outage)
+        browser._observe_event({
+            "type": "event",
+            "method": "network.responseCompleted",
+            "params": {
+                "context": "ctx-1",
+                "navigation": "nav-1",
+                "response": {"url": "https://play.qobuz.com/", "status": 502},
+            },
+        })
+        self.assertEqual(browser.navigation_outage, 502)
+        browser._observe_event({
+            "type": "event",
+            "method": "network.responseCompleted",
+            "params": {
+                "context": "ctx-1",
+                "navigation": "nav-2",
+                "response": {"url": "https://play.qobuz.com/", "status": 200},
+            },
+        })
+        self.assertIsNone(browser.navigation_outage)
+
+    async def test_evaluate_maps_qobuz_outage_exception_without_leaking_text(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        browser.command = AsyncMock(return_value={
+            "type": "exception",
+            "exceptionDetails": {"text": "Error: QobuzOutage:503 at https://www.qobuz.com/api?token=secret"},
+        })
+        with self.assertRaises(BrowserQobuzOutage) as caught:
+            await browser.evaluate("window.__relay.account()")
+        self.assertEqual(caught.exception.status, 503)
+        self.assertNotIn("secret", str(caught.exception))
+
+    async def test_start_capture_fails_fast_when_qobuz_subrequest_returns_502(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        empty = json.dumps({"data": "", "error": "", "format": None})
+        async def evaluate(expression, **_):
+            if "drain()" in expression:
+                browser._observe_event({
+                    "type": "event",
+                    "method": "network.responseCompleted",
+                    "params": {
+                        "context": "ctx-1",
+                        "navigation": None,
+                        "response": {"url": "https://www.qobuz.com/api.json/0.2/track/getFileUrl", "status": 502},
+                    },
+                })
+                return empty
+            if expression == "window.__relay.localSelected()":
+                return True
+            return None
+        browser.evaluate = AsyncMock(side_effect=evaluate)
+        browser.reset_player = AsyncMock()
+        browser.local = AsyncMock()
+        with self.assertRaises(BrowserQobuzOutage) as caught:
+            await browser.start_capture("42", 27)
+        self.assertEqual(caught.exception.status, 502)
+        browser.reset_player.assert_not_awaited()
+
+    async def test_login_reports_qobuz_outage_cleanly_in_setup_snapshot(self):
+        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), close=AsyncMock(), remember_session=AsyncMock())
+        async def start(**_):
+            self.companion.browser = browser
+        self.companion.start_browser.side_effect = start
+        self.companion.account.side_effect = BrowserQobuzOutage(502)
+        await self.setup.action({"action": "login"})
+        await self.setup.task
+        snapshot = self.setup.snapshot()
+        self.assertEqual(snapshot["phase"], "login")
+        self.assertEqual(snapshot["problem_code"], "qobuz_outage")
+        self.assertEqual(snapshot["problem_status"], 502)
+        self.assertIn("502", snapshot["problem"])
+        browser.close.assert_awaited_once()

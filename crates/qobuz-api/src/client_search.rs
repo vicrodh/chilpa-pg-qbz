@@ -25,7 +25,11 @@ impl QobuzClient {
 
     let http_response =
       self.http()?.get(&url).headers(self.api_headers().await?).query(&params).send().await?;
-    log::debug!("[API] search_albums status={}", http_response.status());
+    let status = http_response.status();
+    log::debug!("[API] search_albums status={}", status);
+    if status.is_server_error() {
+      return Err(ApiError::ServerError(status.as_u16()));
+    }
     let response: Value = http_response.json().await?;
 
     let albums = response
@@ -57,7 +61,11 @@ impl QobuzClient {
 
     let http_response =
       self.http()?.get(&url).headers(self.api_headers().await?).query(&params).send().await?;
-    log::debug!("[API] search_tracks status={}", http_response.status());
+    let status = http_response.status();
+    log::debug!("[API] search_tracks status={}", status);
+    if status.is_server_error() {
+      return Err(ApiError::ServerError(status.as_u16()));
+    }
     let response: Value = http_response.json().await?;
 
     let tracks = response
@@ -89,7 +97,11 @@ impl QobuzClient {
 
     let http_response =
       self.http()?.get(&url).headers(self.api_headers().await?).query(&params).send().await?;
-    log::debug!("[API] search_artists status={}", http_response.status());
+    let status = http_response.status();
+    log::debug!("[API] search_artists status={}", status);
+    if status.is_server_error() {
+      return Err(ApiError::ServerError(status.as_u16()));
+    }
     let response: Value = http_response.json().await?;
 
     let artists = response
@@ -113,7 +125,11 @@ impl QobuzClient {
       .query(&[("query", query), ("limit", &limit_str), ("offset", &offset_str)])
       .send()
       .await?;
-    log::debug!("[API] catalog_search status={}", http_response.status());
+    let status = http_response.status();
+    log::debug!("[API] catalog_search status={}", status);
+    if status.is_server_error() {
+      return Err(ApiError::ServerError(status.as_u16()));
+    }
     let response: Value = http_response.json().await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }

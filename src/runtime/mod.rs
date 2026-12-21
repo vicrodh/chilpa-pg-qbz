@@ -3,6 +3,7 @@ pub mod process;
 mod session;
 
 use crate::catalog::{self, CatalogService};
+pub(crate) use fault::{is_qobuz_outage_status, qobuz_outage_message};
 pub use fault::{RpcFault, RpcResult};
 use serde_json::{json, Value};
 pub(crate) use session::SessionContext;
@@ -65,7 +66,7 @@ impl Runtime {
   }
 
   pub async fn call(self: &Arc<Self>, method: &str, request: Value) -> RpcResult {
-    match method {
+    let mut outcome = match method {
       "auth.status" | "auth.login" | "auth.logout" | "settings.open" | "settings.submit" => {
         let _epoch = self.account_epoch.write().await;
         self.account_request(method, request).await
@@ -74,7 +75,11 @@ impl Runtime {
         let _epoch = self.account_epoch.read().await;
         self.read_request(method, request).await
       }
+    };
+    if let Err(ref mut fault) = outcome {
+      fault.localize(self.session.language().as_deref() == Some("es"));
     }
+    outcome
   }
 
   async fn account_request(&self, method: &str, request: Value) -> RpcResult {
@@ -99,7 +104,8 @@ impl Runtime {
         let account = context.access.sign_out(&context.api).await;
         self.catalog.library.reset();
         let reports = context.journal.reset().await;
-        account.and(reports).map_err(|error| RpcFault::new(-32000, error))?;
+        account.map_err(|error| error.into_fault(-32000, language == "es"))?;
+        reports.map_err(|error| RpcFault::new(-32000, error))?;
         Ok(json!({"signed_in":false}))
       }
       "settings.submit" => {
@@ -330,5 +336,25 @@ mod tests {
     assert!(runtime.purpose_negotiated.load(Ordering::Relaxed));
     runtime.greet(json!({"features":{"resolve_purpose":true}})).unwrap();
     assert!(!runtime.purpose_negotiated.load(Ordering::Relaxed));
+  }
+
+  #[test]
+  fn api_outage_statuses_localize_for_spanish_and_english() {
+    for status in [502, 503, 504] {
+      let mut fault = RpcFault::from(qobuz_api::ApiError::ServerError(status));
+      assert_eq!(fault.code, -32000);
+      assert_eq!(
+        fault.data,
+        Some(json!({"terminal":true,"kind":"service_outage","status":status}))
+      );
+      assert!(fault.message.contains(&status.to_string()));
+      assert!(fault.message.contains("not Chilpa"));
+      fault.localize(true);
+      assert!(fault.message.contains(&status.to_string()));
+      assert!(fault.message.contains("no de Chilpa"));
+    }
+    let generic = RpcFault::from(qobuz_api::ApiError::ServerError(500));
+    assert!(generic.data.is_none());
+    assert_eq!(generic.message, "Server error (HTTP 500)");
   }
 }

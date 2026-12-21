@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from companion import Companion, Job
-from driver import BrowserSessionExpired
+from driver import BrowserQobuzOutage, BrowserSessionExpired
 from launch import command, normalize, storage_paths
 from pcm import header
 
@@ -803,6 +803,35 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         await self.stop(ticket)
         await asyncio.gather(job.task, return_exceptions=True)
         self.assertEqual(job.error, "Preparation cancelled")
+
+    async def test_qobuz_outage_on_session_keeps_login_and_reports_502(self):
+        self.companion.setup = SimpleNamespace(phase="ready", cancel=AsyncMock(), settled=AsyncMock())
+        self.companion.session = {"fixture": True}
+        self.companion.account = AsyncMock(side_effect=BrowserQobuzOutage(502))
+        response = await self.client.post("/session", headers={"Authorization": "Bearer " + self.companion.key}, json={})
+        self.assertEqual(response.status, 502)
+        payload = await response.json()
+        self.assertEqual(payload["code"], "qobuz_outage")
+        self.assertEqual(payload["status"], 502)
+        self.assertEqual(self.companion.setup.phase, "ready")
+        self.assertEqual(self.companion.session, {"fixture": True})
+        self.assertEqual(self.companion.last_error_code, "qobuz_outage")
+        self.assertEqual(self.companion.last_error_status, 502)
+
+    async def test_qobuz_outage_fails_fast_without_retrying_or_logging_out(self):
+        self.companion.setup = SimpleNamespace(phase="ready", cancel=AsyncMock(), settled=AsyncMock())
+        self.companion.session = {"fixture": True}
+        self.companion.capture = AsyncMock(side_effect=BrowserQobuzOutage(503))
+        job = Job("42", 27, "fixture", self.companion.cache / "fixture.wav")
+        await self.companion.prepare(job)
+        self.companion.capture.assert_awaited_once()
+        self.assertTrue(job.first.is_set())
+        self.assertTrue(job.finished.is_set())
+        self.assertEqual(job.error_code, "qobuz_outage")
+        self.assertEqual(job.error_status, 503)
+        self.assertEqual(self.companion.setup.phase, "ready")
+        self.assertEqual(self.companion.last_error_code, "qobuz_outage")
+        self.assertEqual(self.companion.last_error_status, 503)
 
     async def test_stop_does_not_cut_short_a_cancellation_under_way(self):
         job = Job("42", 27, "new", self.companion.cache / "pending.wav")

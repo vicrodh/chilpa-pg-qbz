@@ -219,6 +219,7 @@
       const token=store()?.getState().user?.token;
       if(!token)throw Error('Sign in in Firefox');
       const response=await fetch('https://www.qobuz.com/api.json/0.2/user/get',{headers:{'X-App-Id':'798273057','X-User-Auth-Token':token}});
+      if(response.status===502||response.status===503||response.status===504)throw Error('QobuzOutage:'+response.status);
       if(!response.ok)throw Error('Firefox account validation failed');
       const result=await response.json(),user=result.user||result;
       if(!user.id)throw Error('Account has no identity');
@@ -239,6 +240,7 @@
       if (!token) throw Error('Sign in on the official page');
       const response = await fetch('https://www.qobuz.com/api.json/0.2/track/get?track_id=' + encodeURIComponent(id),
         {headers:{'X-App-Id':'798273057','X-User-Auth-Token':token}});
+      if (response.status === 502 || response.status === 503 || response.status === 504) throw Error('QobuzOutage:' + response.status);
       if (!response.ok) throw Error('Track metadata unavailable');
       const t = await response.json();
       return {kind:'track',ref:'track:'+String(t.id),title:t.title,artist:t.performer?.name || t.album?.artist?.name || '',

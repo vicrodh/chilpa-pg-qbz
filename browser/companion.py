@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from aiohttp import web
-from driver import Browser, BrowserSessionExpired, BrowserPageOperationError
+from driver import Browser, BrowserQobuzOutage, BrowserSessionExpired, BrowserPageOperationError
 from pcm import header as wave_header
 from launch import external_environment, profile_for
 from startup_trace import StartupTrace
@@ -109,6 +109,7 @@ class Job:
     metadata: dict | None = None
     error: str = ""
     error_code: str = ""
+    error_status: int = 0
     task: asyncio.Task | None = None
     size: int = 0
     readers: int = 0
@@ -162,6 +163,7 @@ class Companion:
         self.ui_key = secrets.token_urlsafe(24)
         self.last_error = ""
         self.last_error_code = ""
+        self.last_error_status = 0
         self.stopping = asyncio.Event()
         self.idle_task = None
         self.warm_task = None
@@ -279,6 +281,10 @@ class Companion:
                 return web.json_response({"opened": True})
             if request.path == "/session":
                 account = await self.account()
+                if self.last_error_code == "qobuz_outage":
+                    self.last_error = ""
+                    self.last_error_code = ""
+                    self.last_error_status = 0
                 if self.idle_task:
                     self.idle_task.cancel()
                 self.idle_task = asyncio.create_task(self.close_idle_browser())
@@ -291,9 +297,21 @@ class Companion:
             if self.setup:
                 self.setup.phase = "login"
             self.last_error = "The Firefox session expired. Sign in again in the Qobuz settings."
+            self.last_error_code = "session_expired"
+            self.last_error_status = 0
             return web.json_response({"code": "session_expired", "error": self.last_error}, status=401)
+        except BrowserQobuzOutage as error:
+            self.last_error = str(error)
+            self.last_error_code = "qobuz_outage"
+            self.last_error_status = error.status
+            return web.json_response(
+                {"code": "qobuz_outage", "status": error.status, "error": self.last_error},
+                status=502,
+            )
         except (RuntimeError, asyncio.TimeoutError):
             self.last_error = "Firefox is not ready. Open the QBZ settings in Chilpa and check sign-in."
+            self.last_error_code = ""
+            self.last_error_status = 0
             return web.json_response({"error": self.last_error}, status=409)
 
     async def warm_browser(self):
@@ -396,9 +414,10 @@ class Companion:
             if play:
                 job.asked -= 1
         if job.error:
-            return web.json_response(
-                {"code": job.error_code, "error": job.error}, status=502
-            )
+            payload = {"code": job.error_code, "error": job.error}
+            if job.error_status:
+                payload["status"] = job.error_status
+            return web.json_response(payload, status=502)
         return web.json_response(
             {
                 "url": self.origin + "/audio/" + job.ticket,
@@ -681,6 +700,9 @@ class Companion:
                             "Track preparation exceeded three minutes"
                         )
                     if time.monotonic() - delivered > STALL_SECONDS:
+                        outage = getattr(self.browser, "request_outage", None)
+                        if outage:
+                            raise BrowserQobuzOutage(outage)
                         raise RuntimeError("The player stopped delivering media")
                     await asyncio.sleep(0.002 if value["data"] else 0.04)
                 captured = True
@@ -693,6 +715,9 @@ class Companion:
                     if captured:
                         raise
             if process is None:
+                outage = getattr(self.browser, "request_outage", None)
+                if outage:
+                    raise BrowserQobuzOutage(outage)
                 raise RuntimeError("The player delivered no lossless audio")
             process.stdin.close()
             decoded = await asyncio.wait_for(collector, 15)
@@ -754,7 +779,7 @@ class Companion:
                     try:
                         await self.capture(job, timings, mark, info, deadline)
                         break
-                    except (asyncio.CancelledError, BrowserSessionExpired):
+                    except (asyncio.CancelledError, BrowserSessionExpired, BrowserQobuzOutage):
                         raise
                     except Exception as error:
                         info["error"] = str(error)
@@ -770,6 +795,7 @@ class Companion:
                 self.metrics["bytes"] += job.size
                 self.last_error = ""
                 self.last_error_code = ""
+                self.last_error_status = 0
                 self.record(
                     {
                         "event": "track_ready",
@@ -796,6 +822,10 @@ class Companion:
                     self.setup.phase = "login"
                 job.error_code = "session_expired"
                 job.error = "The Firefox session expired. Sign in again in the Qobuz settings."
+            elif isinstance(error, BrowserQobuzOutage):
+                job.error_code = "qobuz_outage"
+                job.error_status = error.status
+                job.error = str(error)
             else:
                 job.error_code = {
                     "The player delivered no initial media after one retry": "capture_start_timeout",
@@ -812,10 +842,14 @@ class Companion:
                     "Media arrived out of order": "capture_order",
                 }.get(str(error), "preparation_failed")
                 job.error = "Firefox could not prepare this track. Retry playback or reconnect in Qobuz settings."
-            self.record({"event": "preparation_failed", "track": job.track, "type": type(error).__name__,
-                         "code": job.error_code, "attempts": len(attempts)})
+            failed_event = {"event": "preparation_failed", "track": job.track, "type": type(error).__name__,
+                            "code": job.error_code, "attempts": len(attempts)}
+            if job.error_status:
+                failed_event["status"] = job.error_status
+            self.record(failed_event)
             self.last_error = job.error
             self.last_error_code = job.error_code
+            self.last_error_status = job.error_status
         finally:
             watch.cancel()
             claim.cancel()

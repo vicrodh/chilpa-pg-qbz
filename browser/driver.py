@@ -7,11 +7,39 @@ import re
 from pathlib import Path
 import socket
 import sys
+from urllib.parse import urlsplit
 from websockets.asyncio.client import connect
 from launch import command as launch_command, external_environment
 
 ROOT = Path(__file__).resolve().parent
 STARTUP_SECONDS = 30
+QOBUZ_OUTAGE_STATUSES = (502, 503, 504)
+OUTAGE_TEXT = re.compile(r"\bQobuzOutage:(502|503|504)\b")
+
+
+def _is_qobuz_host(url):
+    host = (urlsplit(str(url or "")).hostname or "").lower()
+    return (
+        host == "qobuz.com"
+        or host.endswith(".qobuz.com")
+        or host == "streaming-qobuz-std.akamaized.net"
+    )
+
+
+def _outage_from_text(text):
+    match = OUTAGE_TEXT.search(str(text or ""))
+    return int(match.group(1)) if match else None
+
+
+class BrowserQobuzOutage(RuntimeError):
+    """Qobuz's web player or API responded with a 502/503/504 outage status."""
+    def __init__(self, status=502):
+        code = int(status) if str(status).isdigit() else 502
+        self.status = code if code in QOBUZ_OUTAGE_STATUSES else 502
+        super().__init__(
+            f"Qobuz is temporarily unavailable (HTTP {self.status}). "
+            "This is a Qobuz issue, not Chilpa; please wait for Qobuz to resolve it."
+        )
 
 
 class BrowserSessionExpired(RuntimeError):
@@ -41,6 +69,33 @@ class Browser:
         self.process = None
         self.instance = None
         self.ws = None
+        self.context = None
+        self.navigation_outage = None
+        self.request_outage = None
+
+    def _observe_event(self, frame):
+        if frame.get("type") != "event" or frame.get("method") != "network.responseCompleted":
+            return
+        params = frame.get("params") or {}
+        if self.context and params.get("context") != self.context:
+            return
+        response = params.get("response") or {}
+        status = response.get("status")
+        url = response.get("url") or (params.get("request") or {}).get("url") or ""
+        if not _is_qobuz_host(url):
+            return
+        if params.get("navigation") is not None and isinstance(status, int) and 200 <= status < 400:
+            self.navigation_outage = None
+            return
+        if status in QOBUZ_OUTAGE_STATUSES:
+            if params.get("navigation") is not None:
+                self.navigation_outage = status
+            self.request_outage = status
+
+    def _raise_if_outage(self, *, include_requests=False):
+        status = self.navigation_outage or (self.request_outage if include_requests else None)
+        if status:
+            raise BrowserQobuzOutage(status)
 
     async def command(self, method, params):
         async with self.lock:
@@ -52,6 +107,7 @@ class Browser:
             while True:
                 result = json.loads(await asyncio.wait_for(self.ws.recv(), 25))
                 if result.get("id") != ident:
+                    self._observe_event(result)
                     continue
                 if result.get("type") == "error":
                     raise RuntimeError("Firefox control command failed")
@@ -69,7 +125,11 @@ class Browser:
             },
         )
         if result.get("type") == "exception":
-            raise BrowserPageOperationError(expression, result.get("exceptionDetails", {}))
+            details = result.get("exceptionDetails", {})
+            outage = _outage_from_text(details.get("text", ""))
+            if outage:
+                raise BrowserQobuzOutage(outage)
+            raise BrowserPageOperationError(expression, details)
         return result.get("result", {}).get("value")
 
     async def start(self, landing):
@@ -140,6 +200,13 @@ class Browser:
         await self.command("session.new", {"capabilities": {}})
         tree = await self.command("browsingContext.getTree", {})
         self.context = tree["contexts"][0]["context"]
+        try:
+            await self.command(
+                "session.subscribe",
+                {"events": ["network.responseCompleted"], "contexts": [self.context]},
+            )
+        except RuntimeError:
+            pass
         early = (ROOT / "vendor/early.js").read_text()
         bridge = (
             (ROOT / "vendor/bridge.js")
@@ -157,6 +224,8 @@ class Browser:
             + "\n},{once:true});}"
         )
         await self.command("script.addPreloadScript", {"functionDeclaration": code})
+        self.navigation_outage = None
+        self.request_outage = None
         await self.command(
             "browsingContext.navigate",
             {
@@ -165,6 +234,7 @@ class Browser:
                 "wait": "complete",
             },
         )
+        self._raise_if_outage()
         if not self.headless and landing:
             tab = await self.command("browsingContext.create", {"type": "tab"})
             self.ui = tab["context"]
@@ -176,6 +246,8 @@ class Browser:
     async def reset_player(self):
         # A stopped MSE stream may retain only media fragments, without its init
         # segment. Each preparation starts with a fresh page and capture hooks.
+        self.navigation_outage = None
+        self.request_outage = None
         await self.command(
             "browsingContext.navigate",
             {
@@ -184,29 +256,41 @@ class Browser:
                 "wait": "complete",
             },
         )
+        self._raise_if_outage()
         await self.wait_ready()
 
     async def wait_ready(self):
+        self._raise_if_outage()
         for _ in range(60):
             if await self.evaluate("!!window.__relay?.ready()"):
                 return
+            self._raise_if_outage()
             await asyncio.sleep(0.1)
+        self._raise_if_outage(include_requests=True)
         if await self.evaluate("!!window.__zbq?.ready() && !window.__relay?.ready()"):
             raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
         raise RuntimeError("Firefox player did not become ready")
 
     async def account(self):
+        self._raise_if_outage()
         for _ in range(60):
             if await self.evaluate("!!window.__relay?.ready()"):
                 break
+            self._raise_if_outage()
             await asyncio.sleep(0.1)
         else:
+            self._raise_if_outage(include_requests=True)
             raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
-        return json.loads(
-            await self.evaluate(
-                "(async()=>JSON.stringify(await window.__relay.account()))()"
+        self.request_outage = None
+        try:
+            return json.loads(
+                await self.evaluate(
+                    "(async()=>JSON.stringify(await window.__relay.account()))()"
+                )
             )
-        )
+        except BrowserPageOperationError:
+            self._raise_if_outage(include_requests=True)
+            raise
 
     async def remember_session(self):
         if not await self.evaluate("window.__relay.rememberSession()"):
@@ -222,13 +306,18 @@ class Browser:
 
     async def prepare_capture(self, track, quality, *, metadata=None):
         try:
+            self.request_outage = None
             already_started = metadata is None
             if metadata is None:
-                metadata = json.loads(await self.evaluate(
-                    "(async()=>JSON.stringify(await window.__relay.prepare("
-                    + json.dumps(track) + "," + str(quality) + ")))()",
-                    user_activation=True,
-                ))
+                try:
+                    metadata = json.loads(await self.evaluate(
+                        "(async()=>JSON.stringify(await window.__relay.prepare("
+                        + json.dumps(track) + "," + str(quality) + ")))()",
+                        user_activation=True,
+                    ))
+                except BrowserPageOperationError:
+                    self._raise_if_outage(include_requests=True)
+                    raise
             if not metadata.get("available"):
                 raise RuntimeError("This track is not available for full streaming")
             duration = metadata.get("duration_ms")
@@ -250,7 +339,9 @@ class Browser:
             if attempt:
                 await self.reset_player()
                 await self.local()
+                self.request_outage = None
             if attempt or not already_started:
+                self.request_outage = None
                 await self.evaluate("window.__relay.begin(" + json.dumps(track) + "," + str(quality) + ")", user_activation=True)
                 # The official local player can restore the previous queue position.
                 # Capture a new track from its beginning, including repeated plays.
@@ -280,7 +371,9 @@ class Browser:
                             mismatched_stream = True
                             break
                     return value
+                self._raise_if_outage(include_requests=True)
                 await asyncio.sleep(0.1)
+        self._raise_if_outage(include_requests=True)
         if mismatched_stream:
             raise RuntimeError("The browser returned an incomplete preview")
         raise RuntimeError("The player delivered no initial media after one retry")

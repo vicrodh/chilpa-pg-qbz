@@ -10,12 +10,16 @@ impl AccessController {
         let setup = match self.request(&c, "setup", json!({})).await {
           Ok(setup) => setup,
           // The helper started and stopped answering: its reason goes to the notices.
-          Err(error) => json!({"phase":"unavailable","unreachable":true,"problem":error}),
+          Err(error) => {
+            json!({"phase":"unavailable","unreachable":true,"problem":error.to_notice(spanish)})
+          }
         };
         (Some(c), setup)
       }
       Ok(None) => (None, json!({"phase":"unavailable"})),
-      Err(error) => (None, json!({"phase":"unavailable","unreachable":true,"problem":error})),
+      Err(error) => {
+        (None, json!({"phase":"unavailable","unreachable":true,"problem":error.to_notice(spanish)}))
+      }
     };
     if matches!(setup["phase"].as_str(), Some("verify" | "ready")) {
       if let Some(connection) = &connection {
@@ -137,12 +141,32 @@ impl AccessController {
       }
     };
     let mut state = self.state.lock().await;
-    let mut notices: Vec<String> = state.notice.iter().cloned().collect();
-    if let Some(problem) = setup["problem"].as_str().filter(|p| !p.is_empty()) {
-      notices.push(problem.into());
+    let mut notices: Vec<String> =
+      state.notice.iter().map(|error| error.to_notice(spanish)).collect();
+    let mut push_notice = |message: String| {
+      if !message.is_empty() && !notices.contains(&message) {
+        notices.push(message);
+      }
+    };
+    if setup["problem_code"] == "qobuz_outage" {
+      let status = setup["problem_status"]
+        .as_u64()
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|code| is_qobuz_outage_status(*code))
+        .unwrap_or(502);
+      push_notice(qobuz_outage_message(status, spanish));
+    } else if let Some(problem) = setup["problem"].as_str().filter(|p| !p.is_empty()) {
+      push_notice(problem.into());
     }
-    if let Some(problem) = setup["playback_error"].as_str().filter(|problem| !problem.is_empty()) {
-      notices.push(problem.into());
+    if setup["playback_error_code"] == "qobuz_outage" {
+      let status = setup["playback_error_status"]
+        .as_u64()
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|code| is_qobuz_outage_status(*code))
+        .unwrap_or(502);
+      push_notice(qobuz_outage_message(status, spanish));
+    } else if let Some(problem) = setup["playback_error"].as_str().filter(|problem| !problem.is_empty()) {
+      push_notice(problem.into());
     }
     let mut document = json!({
       "status":{"phase":if connected {"ready"} else if matches!(phase, "waiting" | "checking") {"running"} else {"pending"},"label":text("Qobuz account","Cuenta de Qobuz")},

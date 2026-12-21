@@ -285,7 +285,8 @@ impl CatalogService {
         }
       }
     );
-    let mut answer = resolved.map_err(|message| RpcFault::new(-32000, message))?;
+    let spanish = self.session.language().as_deref() == Some("es");
+    let mut answer = resolved.map_err(|error| error.into_fault(-32000, spanish))?;
     let format = &answer["format"];
     let actual_rate = format["sample_rate"].as_u64().unwrap_or(0);
     let actual_bits = format["bits"].as_u64().unwrap_or(0);

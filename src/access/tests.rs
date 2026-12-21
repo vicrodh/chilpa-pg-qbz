@@ -231,3 +231,107 @@ async fn snap_firefox_says_where_its_profile_lives() {
   let form = described(Some(fixture.endpoint.clone())).await;
   assert!(form["wizard"]["description"].as_str().unwrap().contains("~/snap/firefox/common"));
 }
+
+async fn outage_endpoint(path_target: &'static str, status: u16) -> (Value, tokio::task::JoinHandle<()>) {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let endpoint =
+    json!({"protocol":1,"port":listener.local_addr().unwrap().port(),"key":"x".repeat(43)});
+  let worker = tokio::spawn(async move {
+    loop {
+      let (socket, _) = listener.accept().await.unwrap();
+      let mut reader = BufReader::new(socket);
+      let mut line = String::new();
+      reader.read_line(&mut line).await.unwrap();
+      let is_target = line.starts_with(&format!("POST /{path_target} "));
+      let mut length = 0;
+      loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" {
+          break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+          length = value.trim().parse().unwrap();
+        }
+      }
+      let mut bytes = vec![0; length];
+      reader.read_exact(&mut bytes).await.unwrap();
+      let (http_status, body) = if is_target {
+        (
+          "502 Bad Gateway",
+          json!({"code":"qobuz_outage","status":status,"error":"Qobuz outage"}).to_string(),
+        )
+      } else {
+        (
+          "200 OK",
+          json!({
+            "phase":"ready",
+            "found":[],
+            "mode":"native",
+            "snap":false,
+            "playback_error":"Qobuz outage",
+            "playback_error_code":"qobuz_outage",
+            "playback_error_status":status,
+          })
+          .to_string(),
+        )
+      };
+      reader
+        .get_mut()
+        .write_all(
+          format!(
+            "HTTP/1.1 {http_status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          )
+          .as_bytes(),
+        )
+        .await
+        .unwrap();
+    }
+  });
+  (endpoint, worker)
+}
+
+#[tokio::test]
+async fn qobuz_outage_from_browser_surfaces_as_localized_service_outage_not_auth_failure() {
+  let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+  let (endpoint, worker) = outage_endpoint("session", 502).await;
+  let directory = tempfile::tempdir().unwrap();
+  let session =
+    crate::runtime::SessionContext::new(directory.path().into(), directory.path().into());
+  session.set_locale("es-MX");
+  session.access.configure(endpoint);
+  session.load().await.unwrap();
+  let fault = session.require_identity().await.unwrap_err();
+  assert_eq!(fault.code, -32000, "Qobuz 502 must not be reported as an auth error");
+  assert!(fault.message.contains("502"));
+  assert!(fault.message.contains("Qobuz"));
+  assert!(fault.message.contains("no de Chilpa"));
+  assert_eq!(fault.data, Some(json!({"terminal":true,"kind":"service_outage","status":502})));
+  let form_es = session.access.form(&session.api, "es").await;
+  let notices_es = form_es["notices"].as_array().unwrap();
+  assert_eq!(notices_es.len(), 1, "duplicate outage notices should be collapsed: {notices_es:?}");
+  assert!(notices_es[0].as_str().unwrap().contains("no de Chilpa"));
+  let form_en = session.access.form(&session.api, "en").await;
+  let notices_en = form_en["notices"].as_array().unwrap();
+  assert_eq!(notices_en.len(), 1);
+  assert!(notices_en[0].as_str().unwrap().contains("not Chilpa"));
+  worker.abort();
+}
+
+#[tokio::test]
+async fn resolve_preserves_qobuz_outage_status_code_from_companion() {
+  let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+  let (endpoint, worker) = outage_endpoint("resolve", 504).await;
+  let directory = tempfile::tempdir().unwrap();
+  let access = AccessController::new(directory.path());
+  access.configure(endpoint);
+  let api = QobuzClient::new().unwrap();
+  let _ = access.load(&api).await;
+  let error = access.resolve(42, 27, None, Some("play")).await.unwrap_err();
+  assert_eq!(error, AccessError::QobuzOutage(504));
+  let fault = error.into_fault(-32000, false);
+  assert!(fault.message.contains("HTTP 504"));
+  assert!(fault.message.contains("not Chilpa"));
+  worker.abort();
+}

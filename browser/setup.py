@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 from urllib.parse import unquote, urlsplit
+from driver import BrowserQobuzOutage
 from launch import candidates, flatpak_available, normalize, snap_firefox
 
 
@@ -14,6 +15,8 @@ class Setup:
         self.file = companion.directory / "launcher.json"
         self.phase = "detect"
         self.problem = ""
+        self.problem_code = ""
+        self.problem_status = 0
         self.task = None
         self.found = []
         self.initial = None
@@ -92,10 +95,14 @@ class Setup:
             json.dump({"mode": mode, "path": self.companion.args.firefox, "ffmpeg": self.companion.args.ffmpeg}, output)
         self.phase = "login"
         self.problem = ""
+        self.problem_code = ""
+        self.problem_status = 0
 
     def snapshot(self):
-        return {"phase": self.phase, "problem": self.problem, "playback_error": getattr(self.companion, "last_error", ""),
-                "playback_error_code": getattr(self.companion, "last_error_code", ""), "found": self.found,
+        return {"phase": self.phase, "problem": self.problem, "problem_code": self.problem_code,
+                "problem_status": self.problem_status, "playback_error": getattr(self.companion, "last_error", ""),
+                "playback_error_code": getattr(self.companion, "last_error_code", ""),
+                "playback_error_status": getattr(self.companion, "last_error_status", 0), "found": self.found,
                 "mode": self.companion.args.mode, "path": self.companion.args.firefox,
                 "snap": self.companion.args.mode == "native" and snap_firefox(self.companion.args.firefox),
                 "directory": sys.platform == "darwin", "missing_decoder": not bool(getattr(self.companion.args, "ffmpeg", None))}
@@ -106,6 +113,9 @@ class Setup:
             with open(self.file, "w", opener=lambda p, f: os.open(p, f, 0o600)) as output:
                 json.dump({"mode": self.companion.args.mode, "path": self.companion.args.firefox, "verified": True, "ffmpeg": self.companion.args.ffmpeg}, output)
             self.phase = "ready"
+            self.problem = ""
+            self.problem_code = ""
+            self.problem_status = 0
         elif action == "disconnect":
             await self.cancel()
             self.select(self.companion.args.mode, self.companion.args.firefox)
@@ -116,6 +126,9 @@ class Setup:
         elif action == "detect":
             await self.cancel()
             self.phase = "detect"
+            self.problem = ""
+            self.problem_code = ""
+            self.problem_status = 0
             return await self.detect()
         elif action == "select":
             await self.cancel()
@@ -136,7 +149,7 @@ class Setup:
         elif action == "login" and self.phase not in ("waiting", "checking"):
             if any(not job.finished.is_set() for job in self.companion.jobs.values()):
                 raise ValueError("Wait for audio preparation to finish before signing in")
-            self.phase, self.problem = "waiting", ""
+            self.phase, self.problem, self.problem_code, self.problem_status = "waiting", "", "", 0
             self.task = asyncio.create_task(self.login())
         elif action == "change":
             await self.cancel()
@@ -161,10 +174,14 @@ class Setup:
                     try:
                         await companion.account(refresh=True)
                         break
+                    except BrowserQobuzOutage:
+                        raise
                     except RuntimeError:
                         await asyncio.sleep(1.5)
                 await companion.browser.remember_session()
                 companion.last_error = ""
+                companion.last_error_code = ""
+                companion.last_error_status = 0
                 self.phase = "checking"
                 async with companion.browser_lock:
                     await companion.browser.close()
@@ -176,9 +193,16 @@ class Setup:
                 self.phase = "verify"
         except asyncio.CancelledError:
             raise
+        except BrowserQobuzOutage as error:
+            self.phase = "login"
+            self.problem = str(error)
+            self.problem_code = "qobuz_outage"
+            self.problem_status = error.status
         except (RuntimeError, TimeoutError, OSError):
             self.phase = "login"
             self.problem = "Sign-in did not complete. Try again in Firefox."
+            self.problem_code = ""
+            self.problem_status = 0
         finally:
             async with companion.browser_lock:
                 if companion.browser:

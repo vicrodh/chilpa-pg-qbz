@@ -11,7 +11,7 @@ pub(super) struct BrowserConnection {
   pub relay: bool,
 }
 impl BrowserConnection {
-  pub fn validate(&self) -> Result<(), String> {
+  pub fn validate(&self) -> Result<(), AccessError> {
     if self.port <= 1024
       || !(32..=128).contains(&self.key.len())
       || !self.key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
@@ -28,7 +28,7 @@ impl AccessController {
     connection: &BrowserConnection,
     path: &str,
     body: Value,
-  ) -> Result<Value, String> {
+  ) -> Result<Value, AccessError> {
     let seconds = if path == "resolve" { 19 } else { 10 };
     let (status, value) = if connection.relay {
       self.relayed(path, body, seconds).await?
@@ -38,6 +38,14 @@ impl AccessController {
     if !(200..300).contains(&status) {
       if value["code"] == "session_expired" {
         return Err("The Firefox session expired. Sign in again in the Qobuz settings.".into());
+      }
+      if value["code"] == "qobuz_outage" {
+        let outage = value["status"]
+          .as_u64()
+          .and_then(|value| u16::try_from(value).ok())
+          .filter(|code| is_qobuz_outage_status(*code))
+          .unwrap_or(502);
+        return Err(AccessError::QobuzOutage(outage));
       }
       return Err(
         match status {
@@ -58,7 +66,7 @@ impl AccessController {
     path: &str,
     body: Value,
     seconds: u64,
-  ) -> Result<(u16, Value), String> {
+  ) -> Result<(u16, Value), AccessError> {
     let mut response = self
       .network
       .post(format!("http://127.0.0.1:{}/{}", connection.port, path))
@@ -85,7 +93,7 @@ impl AccessController {
 
   /// The same call, made by the host with the key it holds; it answers with
   /// the browser's status and JSON reply, already bounded.
-  async fn relayed(&self, path: &str, body: Value, seconds: u64) -> Result<(u16, Value), String> {
+  async fn relayed(&self, path: &str, body: Value, seconds: u64) -> Result<(u16, Value), AccessError> {
     let answer = self
       .host
       .call(

@@ -1,4 +1,5 @@
 //! Host-managed browser setup; provider credentials are held only in memory.
+use crate::runtime::{is_qobuz_outage_status, qobuz_outage_message, RpcFault};
 use qobuz_api::QobuzClient;
 use qobuz_models::UserSession;
 use serde_json::{json, Value};
@@ -14,12 +15,46 @@ pub use host::Host;
 use tokio::sync::Mutex;
 use transport::BrowserConnection;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessError {
+  QobuzOutage(u16),
+  Message(String),
+}
+
+impl AccessError {
+  pub fn into_fault(self, default_code: i64, spanish: bool) -> RpcFault {
+    match self {
+      Self::QobuzOutage(status) => RpcFault::service_outage(status, spanish),
+      Self::Message(message) => RpcFault::new(default_code, message),
+    }
+  }
+
+  pub fn to_notice(&self, spanish: bool) -> String {
+    match self {
+      Self::QobuzOutage(status) => qobuz_outage_message(*status, spanish),
+      Self::Message(message) => message.clone(),
+    }
+  }
+}
+
+impl From<&str> for AccessError {
+  fn from(message: &str) -> Self {
+    Self::Message(message.into())
+  }
+}
+
+impl From<String> for AccessError {
+  fn from(message: String) -> Self {
+    Self::Message(message)
+  }
+}
+
 #[derive(Default)]
 struct State {
   connection: Option<BrowserConnection>,
   revision: u64,
   last_form: Value,
-  notice: Option<String>,
+  notice: Option<AccessError>,
   last_warm: Option<Instant>,
 }
 pub struct AccessController {
@@ -48,7 +83,7 @@ impl AccessController {
   pub fn configure(&self, value: Value) {
     let _ = self.managed.set(value);
   }
-  async fn accept(&self, api: &QobuzClient, connection: &BrowserConnection) -> Result<(), String> {
+  async fn accept(&self, api: &QobuzClient, connection: &BrowserConnection) -> Result<(), AccessError> {
     let value = self.request(connection, "session", json!({})).await?;
     let session: UserSession =
       serde_json::from_value(value["session"].clone()).map_err(|_| "Invalid Firefox account")?;
@@ -56,14 +91,14 @@ impl AccessController {
     api
       .configure_browser(app.into(), session)
       .await
-      .map_err(|_| "Firefox account validation failed".into())
+      .map_err(|_| AccessError::from("Firefox account validation failed"))
   }
   async fn complete_session(
     &self,
     api: &QobuzClient,
     connection: &BrowserConnection,
     setup: &Value,
-  ) -> Result<(), String> {
+  ) -> Result<(), AccessError> {
     let _activation = self.activation.lock().await;
     if !api.is_logged_in().await {
       self.accept(api, connection).await?;
@@ -79,7 +114,7 @@ impl AccessController {
   }
   /// The helper the host started, taken on first use: the settings form can
   /// open before the startup load has run.
-  async fn connection(&self) -> Result<Option<BrowserConnection>, String> {
+  async fn connection(&self) -> Result<Option<BrowserConnection>, AccessError> {
     let mut state = self.state.lock().await;
     if state.connection.is_none() {
       let value = self.managed.get().cloned().unwrap_or(Value::Null);
@@ -92,7 +127,7 @@ impl AccessController {
     }
     Ok(state.connection.clone())
   }
-  pub async fn load(&self, api: &QobuzClient) -> Result<(), String> {
+  pub async fn load(&self, api: &QobuzClient) -> Result<(), AccessError> {
     if let Some(connection) = self.connection().await? {
       let setup = self.request(&connection, "setup", json!({})).await?;
       if matches!(setup["phase"].as_str(), Some("verify" | "ready")) {
@@ -103,7 +138,7 @@ impl AccessController {
     }
     Ok(())
   }
-  pub async fn refresh(&self, api: &QobuzClient) -> Result<(), String> {
+  pub async fn refresh(&self, api: &QobuzClient) -> Result<(), AccessError> {
     let connection = self
       .state
       .lock()
@@ -137,7 +172,7 @@ impl AccessController {
     quality: u32,
     metadata: Option<Value>,
     purpose: Option<&str>,
-  ) -> Result<Value, String> {
+  ) -> Result<Value, AccessError> {
     let connection = self
       .state
       .lock()
@@ -166,7 +201,7 @@ impl AccessController {
   pub async fn inspect(&self, api: &QobuzClient) -> Value {
     json!({"signed_in":api.is_logged_in().await,"pending":false})
   }
-  pub async fn sign_out(&self, api: &QobuzClient) -> Result<(), String> {
+  pub async fn sign_out(&self, api: &QobuzClient) -> Result<(), AccessError> {
     api.logout().await;
     let connection = self.state.lock().await.connection.clone();
     if let Some(connection) = connection {
@@ -179,7 +214,7 @@ impl AccessController {
     self.state.lock().await.notice = outcome.err();
     self.form(api, language).await
   }
-  async fn apply_action(&self, api: &QobuzClient, payload: &Value) -> Result<(), String> {
+  async fn apply_action(&self, api: &QobuzClient, payload: &Value) -> Result<(), AccessError> {
     if payload["revision"].as_u64() != Some(self.state.lock().await.revision) {
       return Err("Reopen settings and try again.".into());
     }

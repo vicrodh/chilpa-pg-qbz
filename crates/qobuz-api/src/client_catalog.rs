@@ -92,6 +92,9 @@ impl QobuzClient {
       offset,
       status
     );
+    if status.is_server_error() {
+      return Err(ApiError::ServerError(status.as_u16()));
+    }
 
     let body_text = http_response.text().await?;
     if !status.is_success() {
@@ -167,6 +170,9 @@ impl QobuzClient {
       .send()
       .await?;
     let status = http_response.status();
+    if status.is_server_error() {
+      return Err(ApiError::ServerError(status.as_u16()));
+    }
     if !status.is_success() {
       return Err(ApiError::ApiResponse(format!("get_album_suggest({album_id}) status {status}")));
     }
@@ -210,6 +216,9 @@ impl QobuzClient {
       .send()
       .await?;
     let status = http_response.status();
+    if status.is_server_error() {
+      return Err(ApiError::ServerError(status.as_u16()));
+    }
     if !status.is_success() {
       return Err(ApiError::ApiResponse(format!("get_dynamic_suggest status {status}")));
     }
@@ -243,6 +252,9 @@ impl QobuzClient {
       .send()
       .await?;
     let status = http_response.status();
+    if status.is_server_error() {
+      return Err(ApiError::ServerError(status.as_u16()));
+    }
     if !status.is_success() {
       return Err(ApiError::ApiResponse(format!("get_radio({path}, {id}) status {status}")));
     }

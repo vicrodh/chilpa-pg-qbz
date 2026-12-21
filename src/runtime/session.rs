@@ -39,7 +39,8 @@ impl SessionContext {
     self
       .loaded
       .get_or_try_init(|| async {
-        self.access.load(&self.api).await.map_err(|error| RpcFault::new(-32000, error))?;
+        let spanish = self.language().as_deref() == Some("es");
+        self.access.load(&self.api).await.map_err(|error| error.into_fault(-32000, spanish))?;
         self.journal.recover().await.map_err(|error| RpcFault::new(-32000, error))?;
         if let Some(language) = self.language() {
           self.api.set_locale(language).await;
@@ -56,7 +57,8 @@ impl SessionContext {
     }
     self.load().await?;
     if !self.api.is_logged_in().await {
-      self.access.refresh(&self.api).await.map_err(|error| RpcFault::new(-32001, error))?;
+      let spanish = self.language().as_deref() == Some("es");
+      self.access.refresh(&self.api).await.map_err(|error| error.into_fault(-32001, spanish))?;
     }
     if self.api.is_logged_in().await {
       Ok(())

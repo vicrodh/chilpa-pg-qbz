@@ -45,7 +45,11 @@ impl QobuzClient {
     _method_name: &str,
     params: &[(&str, String)],
   ) -> Result<reqwest::Response> {
-    Ok(self.http()?.get(url).headers(self.api_headers().await?).query(params).send().await?)
+    let response = self.http()?.get(url).headers(self.api_headers().await?).query(params).send().await?;
+    if response.status().is_server_error() {
+      return Err(ApiError::ServerError(response.status().as_u16()));
+    }
+    Ok(response)
   }
 
   pub(crate) async fn signed_get_auth(
@@ -54,14 +58,16 @@ impl QobuzClient {
     _method_name: &str,
     params: &[(&str, String)],
   ) -> Result<reqwest::Response> {
-    Ok(
-      self
-        .http()?
-        .get(url)
-        .headers(self.authenticated_headers().await?)
-        .query(params)
-        .send()
-        .await?,
-    )
+    let response = self
+      .http()?
+      .get(url)
+      .headers(self.authenticated_headers().await?)
+      .query(params)
+      .send()
+      .await?;
+    if response.status().is_server_error() {
+      return Err(ApiError::ServerError(response.status().as_u16()));
+    }
+    Ok(response)
   }
 }
