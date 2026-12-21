@@ -660,3 +660,19 @@ fn every_library_view_names_its_kinds() {
     assert!(!view_kinds(view).is_empty(), "{view}");
   }
 }
+
+#[test]
+fn a_deferred_outage_keeps_its_fields_and_is_localized() {
+  let mut progress = Progress::default();
+  let mut fault = LibraryCatalog::defer(&mut progress, qobuz_api::ApiError::ServerError(503));
+  let data = fault.data.clone().expect("a deferred fault says when to retry");
+  assert_eq!(data["kind"], "service_outage", "{data}");
+  assert_eq!(data["status"], 503, "{data}");
+  assert_eq!(data["transient"], true, "{data}");
+  assert_eq!(data["retry_after_ms"], 10_000, "{data}");
+  // The sync retries it, as before: a deferred fault is never terminal.
+  assert!(data.get("terminal").is_none(), "{data}");
+  assert!(progress.retry_at.is_some());
+  fault.localize(true);
+  assert!(fault.message.contains("(error HTTP 503)"), "{}", fault.message);
+}

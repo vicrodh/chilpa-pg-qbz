@@ -479,7 +479,16 @@ impl LibraryCatalog {
       );
     let mut fault: RpcFault = error.into();
     if transient {
-      fault.data = Some(json!({"retry_after_ms":seconds * 1000,"transient":true}));
+      let mut data = json!({"retry_after_ms":seconds * 1000,"transient":true});
+      // An outage keeps what names it, so its notice is still localized.
+      if let Some(previous) = &fault.data {
+        for key in ["kind", "status"] {
+          if let Some(value) = previous.get(key) {
+            data[key] = value.clone();
+          }
+        }
+      }
+      fault.data = Some(data);
     }
     fault
   }
