@@ -73,6 +73,9 @@ class Browser:
         self.navigation_outage = None
         self.request_outage = None
         self.api_outage = None
+        # Whether the current page was already found ready or not ready: after
+        # that, a 5xx seen earlier belongs to another operation.
+        self.page_judged = False
 
     def _observe_event(self, frame):
         if frame.get("type") != "event" or frame.get("method") != "network.responseCompleted":
@@ -104,11 +107,17 @@ class Browser:
         self.request_outage = None
         self.api_outage = None
 
+    def _new_page(self):
+        self.navigation_outage = None
+        self._forget_requests()
+        self.page_judged = False
+
     async def _not_ready(self, unloaded):
         """Why the page did not become ready. A page that failed to load is an
         outage. A loaded player without a session is an expired session, unless
         the API itself answered 5xx meanwhile: then it could not say. Anything
         else is an outage if one was seen, or `unloaded`."""
+        self.page_judged = True
         self._raise_if_outage()
         if await self.evaluate("!!window.__zbq?.ready() && !window.__relay?.ready()"):
             if self.api_outage:
@@ -244,8 +253,7 @@ class Browser:
             + "\n},{once:true});}"
         )
         await self.command("script.addPreloadScript", {"functionDeclaration": code})
-        self.navigation_outage = None
-        self._forget_requests()
+        self._new_page()
         await self.command(
             "browsingContext.navigate",
             {
@@ -266,8 +274,7 @@ class Browser:
     async def reset_player(self):
         # A stopped MSE stream may retain only media fragments, without its init
         # segment. Each preparation starts with a fresh page and capture hooks.
-        self.navigation_outage = None
-        self._forget_requests()
+        self._new_page()
         await self.command(
             "browsingContext.navigate",
             {
@@ -283,15 +290,25 @@ class Browser:
         self._raise_if_outage()
         for _ in range(60):
             if await self.evaluate("!!window.__relay?.ready()"):
+                self.page_judged = True
                 return
             self._raise_if_outage()
             await asyncio.sleep(0.1)
         await self._not_ready(RuntimeError("Firefox player did not become ready"))
 
-    async def account(self):
-        self._raise_if_outage()
+    async def account(self, *, reload=True):
+        if self.navigation_outage:
+            # The page is still the one that failed to load. Load it again, so
+            # an outage is reported only from a request made now; unless a
+            # preparation holds the page, whose own attempt reloads it.
+            if not reload:
+                self._raise_if_outage()
+            await self.reset_player()
+        elif self.page_judged:
+            self._forget_requests()
         for _ in range(60):
             if await self.evaluate("!!window.__relay?.ready()"):
+                self.page_judged = True
                 break
             self._raise_if_outage()
             await asyncio.sleep(0.1)

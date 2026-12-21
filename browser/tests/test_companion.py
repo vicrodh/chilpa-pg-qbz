@@ -818,6 +818,15 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.companion.last_error_code, "qobuz_outage")
         self.assertEqual(self.companion.last_error_status, 502)
 
+    async def test_account_reloads_a_failed_page_only_when_no_preparation_holds_it(self):
+        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), account=AsyncMock(return_value={"id": 1}), close=AsyncMock())
+        self.companion.browser = browser
+        await self.companion.account(refresh=True)
+        browser.account.assert_awaited_with(reload=True)
+        async with self.companion.preparing:
+            await self.companion.account(refresh=True)
+        browser.account.assert_awaited_with(reload=False)
+
     async def test_a_passing_qobuz_outage_is_retried_and_the_track_plays(self):
         self.companion.setup = SimpleNamespace(phase="ready", cancel=AsyncMock(), settled=AsyncMock())
         self.companion.session = {"fixture": True}

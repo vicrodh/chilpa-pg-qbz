@@ -351,12 +351,9 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
                 })
                 browser.evaluate = AsyncMock(return_value=False)
                 with self.assertRaises(BrowserQobuzOutage) as caught:
-                    await browser.account()
-                self.assertEqual(caught.exception.status, status)
-                browser.evaluate.assert_not_awaited()
-                with self.assertRaises(BrowserQobuzOutage) as caught:
                     await browser.wait_ready()
                 self.assertEqual(caught.exception.status, status)
+                browser.evaluate.assert_not_awaited()
 
     async def test_non_qobuz_502_is_ignored_and_200_clears_navigation_outage(self):
         browser = Browser(self.root, "fixture")
@@ -571,3 +568,70 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BrowserPageOperationError) as caught:
             await browser.account()
         self.assertNotIsInstance(caught.exception, BrowserQobuzOutage)
+
+    def _failed_page(self, browser, status):
+        browser._observe_event({
+            "type": "event",
+            "method": "network.responseCompleted",
+            "params": {"context": "ctx-1", "navigation": "nav-1",
+                       "response": {"url": "https://play.qobuz.com/", "status": status}},
+        })
+
+    async def test_account_reloads_a_page_left_by_an_earlier_outage(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        self._failed_page(browser, 503)
+        async def reload():
+            browser.navigation_outage = None
+        browser.reset_player = AsyncMock(side_effect=reload)
+        async def evaluate(expression, **_):
+            if "__relay.account()" in expression:
+                return json.dumps({"id": 7})
+            return True
+        browser.evaluate = AsyncMock(side_effect=evaluate)
+        self.assertEqual(await browser.account(), {"id": 7})
+        browser.reset_player.assert_awaited_once()
+
+    async def test_account_reports_an_outage_only_from_its_own_reload(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        self._failed_page(browser, 503)
+        browser.reset_player = AsyncMock(side_effect=BrowserQobuzOutage(502))
+        browser.evaluate = AsyncMock(return_value=False)
+        with self.assertRaises(BrowserQobuzOutage) as caught:
+            await browser.account()
+        self.assertEqual(caught.exception.status, 502)
+        browser.reset_player.assert_awaited_once()
+        browser.evaluate.assert_not_awaited()
+
+    async def test_a_later_account_check_ignores_a_5xx_from_an_earlier_operation(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        ready = [True]
+        async def evaluate(expression, **_):
+            if "__relay.account()" in expression:
+                return json.dumps({"id": 7})
+            if "__zbq?.ready() &&" in expression:
+                return True
+            return ready[0]
+        browser.evaluate = AsyncMock(side_effect=evaluate)
+        self.assertEqual(await browser.account(), {"id": 7})
+        # A capture that ran on this page saw the API answer 503.
+        self._subrequest_5xx(browser, 503, "https://www.qobuz.com/api.json/0.2/track/getFileUrl")
+        # Later the session is gone; nothing in this check answered 5xx.
+        ready[0] = False
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaises(BrowserSessionExpired) as caught:
+                await browser.account()
+        self.assertNotIsInstance(caught.exception, BrowserQobuzOutage)
+
+    async def test_account_does_not_reload_a_page_a_preparation_holds(self):
+        browser = Browser(self.root, "fixture")
+        browser.context = "ctx-1"
+        self._failed_page(browser, 503)
+        browser.reset_player = AsyncMock()
+        browser.evaluate = AsyncMock(return_value=False)
+        with self.assertRaises(BrowserQobuzOutage) as caught:
+            await browser.account(reload=False)
+        self.assertEqual(caught.exception.status, 503)
+        browser.reset_player.assert_not_awaited()

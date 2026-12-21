@@ -216,7 +216,7 @@ class Companion:
         if self.session and not refresh and time.monotonic() - self.session_at < 300:
             return self.session
         await self.start_browser()
-        self.session = await self.browser.account()
+        self.session = await self.browser.account(reload=not self.preparing.locked())
         self.session_at = time.monotonic()
         return self.session
 
