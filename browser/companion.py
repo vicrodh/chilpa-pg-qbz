@@ -22,6 +22,7 @@ from driver import (Browser, BrowserNotReady, BrowserPageOperationError, Browser
                     BrowserUnconfirmed)
 from pcm import header as wave_header
 from launch import external_environment, profile_for
+from redact import redacted, without_paths
 from startup_trace import StartupTrace
 
 MAX_TRACK = 480 * 1024 * 1024
@@ -84,10 +85,16 @@ def token(account):
 
 
 async def tail(stream, limit=4096):
-    """The last bytes a process wrote to a pipe, read to its end so it never blocks."""
-    kept = b""
+    """The last lines a process wrote to a pipe, read to its end so it never
+    blocks. A line the limit cuts is left out: without its beginning, what
+    remains of a path no longer looks like one."""
+    kept, cut = b"", False
     while chunk := await stream.read(4096):
-        kept = (kept + chunk)[-limit:]
+        kept += chunk
+        cut = cut or len(kept) > limit
+        kept = kept[-limit:]
+    if cut:
+        kept = kept.partition(b"\n")[2]
     return kept.decode(errors="replace").strip()
 
 
@@ -707,8 +714,9 @@ class Companion:
 
     def record(self, event):
         """One line per preparation event: on stderr, and in a small log beside the
-        profile that outlives the process and needs no access to its output."""
-        line = json.dumps(event)
+        profile that outlives the process and needs no access to its output. It
+        names no file: users post it in public."""
+        line = json.dumps(redacted(event))
         print(line, file=sys.stderr, flush=True)
         try:
             log = self.directory / "playback.log"
@@ -908,7 +916,7 @@ class Companion:
                 await asyncio.gather(collector, return_exceptions=True)
             if errors:
                 try:
-                    info["ffmpeg"] = (await asyncio.wait_for(errors, 2))[-1000:]
+                    info["ffmpeg"] = without_paths(await asyncio.wait_for(errors, 2))[-1000:]
                 except (asyncio.TimeoutError, Exception):
                     errors.cancel()
 

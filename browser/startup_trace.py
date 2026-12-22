@@ -1,6 +1,6 @@
 """Startup trace kept beside the helper's data: the host discards its stderr,
 so a report needs this file to say where a start stopped. It never holds the
-connection key, account data or page content."""
+connection key, account data, page content or the path of a file."""
 
 import os
 from pathlib import Path
@@ -8,6 +8,8 @@ import platform
 import sys
 import time
 import traceback
+
+from redact import without_paths
 
 NAME = "startup.log"
 
@@ -44,7 +46,7 @@ class StartupTrace:
             return
         line = f"{time.monotonic() - self.started:8.3f}s {stage}"
         for key, value in details.items():
-            line += f" {key}={value}"
+            line += f" {key}={without_paths(str(value))}"
         try:
             with open(self.path, "a") as output:
                 output.write(line + "\n")
