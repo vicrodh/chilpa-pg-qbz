@@ -551,6 +551,15 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                 await browser.wait_ready()
         self.assertEqual(str(caught.exception), "Firefox player did not become ready")
 
+    async def test_only_502_503_and_504_from_qobuz_count_as_down(self):
+        # Any other answer, a 5xx included, says nothing about an outage.
+        for answers in ((500, 520), (501, 505), (500, 500), (429, 599)):
+            with self.subTest(answers=answers):
+                browser, _ = self.browser(ready=False, probe=answers)
+                with patch("driver.asyncio.sleep", new=AsyncMock()):
+                    with self.assertRaises(BrowserSessionExpired):
+                        await browser.account()
+
     async def test_a_failed_account_check_is_blamed_on_qobuz_only_when_it_is_down(self):
         failure = BrowserPageOperationError("window.__relay.account()", {"text": "Error: Firefox account validation failed"})
         browser, _ = self.browser(account=failure, probe=(504, 0))
