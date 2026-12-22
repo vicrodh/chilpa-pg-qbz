@@ -321,8 +321,10 @@ class Companion:
                 if any(not job.finished.is_set() for job in self.jobs.values()):
                     return
                 await self.start_browser()
-                await self.browser.wait_ready()
-                await self.account()
+                # Right after a cold start, and its failures are dropped: Play
+                # reports them, asking Qobuz then if it must.
+                await self.browser.wait_ready(probe=False)
+                await self.account(probe=False)
                 self.metrics["warm_ready"] += 1
         except Exception:
             pass  # Play reports any actual failure; warming is only an optimization.
@@ -1092,7 +1094,8 @@ async def run(args, trace):
         if args.headless:
             for _ in range(80):
                 try:
-                    await companion.account()
+                    # Waits for the player as the sign-in waits for the user.
+                    await companion.account(probe=False)
                     break
                 except RuntimeError:
                     await asyncio.sleep(0.25)

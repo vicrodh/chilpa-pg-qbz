@@ -244,10 +244,10 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         with patch("driver.asyncio.sleep", new=AsyncMock()):
             with self.assertRaises(RuntimeError):
                 await browser.local()
-        # Sixty readiness checks, the expired-session check, and the one
-        # question to Qobuz that a failure asks.
-        self.assertEqual(browser.evaluate.await_count, 62)
-        self.assertEqual(browser.evaluate.await_args_list[-1].args[0], driver.PROBE)
+        # Sixty readiness checks and the expired-session check, as before the
+        # probe: a player that did not become ready asks Qobuz nothing here.
+        self.assertEqual(browser.evaluate.await_count, 61)
+        self.assertNotIn(driver.PROBE, [call.args[0] for call in browser.evaluate.await_args_list])
 
     async def test_empty_capture_retries_once_and_preserves_the_first_media_reply(self):
         browser = Browser(self.root, "fixture")
@@ -506,15 +506,25 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(page.navigations, 0)
 
     async def test_a_page_that_did_not_load_while_qobuz_is_down_is_an_outage(self):
-        for operation in ("wait_ready", "account"):
-            for answers, status in (((0, 503), 503), ((502, 0), 502), ((504, 503), 504)):
-                with self.subTest(operation=operation, answers=answers):
-                    browser, page = self.browser(ready=False, loaded=False, probe=answers)
-                    with patch("driver.asyncio.sleep", new=AsyncMock()):
-                        with self.assertRaises(BrowserQobuzOutage) as caught:
-                            await getattr(browser, operation)()
-                    self.assertEqual(caught.exception.status, status)
-                    self.assertEqual(page.probes, 1)
+        for answers, status in (((0, 503), 503), ((502, 0), 502), ((504, 503), 504)):
+            with self.subTest(answers=answers):
+                browser, page = self.browser(ready=False, loaded=False, probe=answers)
+                with patch("driver.asyncio.sleep", new=AsyncMock()):
+                    with self.assertRaises(BrowserQobuzOutage) as caught:
+                        await browser.account()
+                self.assertEqual(caught.exception.status, status)
+                self.assertEqual(page.probes, 1)
+
+    async def test_a_player_that_did_not_become_ready_is_left_to_its_operation(self):
+        # A preparation retries this failure and asks Qobuz after its last
+        # attempt; asking here would also ask on an attempt that a retry saves.
+        browser, page = self.browser(ready=False, loaded=False, probe=(503, 503))
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaises(RuntimeError) as caught:
+                await browser.wait_ready()
+        self.assertNotIsInstance(caught.exception, BrowserQobuzOutage)
+        self.assertEqual(str(caught.exception), "Firefox player did not become ready")
+        self.assertEqual(page.probes, 0)
 
     async def test_a_player_without_session_is_expired_unless_qobuz_is_down(self):
         for operation in ("wait_ready", "account"):

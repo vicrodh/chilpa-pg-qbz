@@ -8,13 +8,14 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 from unittest.mock import patch, AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
-from companion import CAPTURE_ATTEMPTS, Companion, Job
+from companion import CAPTURE_ATTEMPTS, Companion, Job, run as companion_run
 from driver import Browser, BrowserQobuzOutage, BrowserSessionExpired
 from bidi_fixture import ClosedSocket, live_process
 from setup import Setup
@@ -1056,7 +1057,7 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
         browser.ws = SimpleNamespace(state=State.OPEN, close=AsyncMock())
         browser.close = AsyncMock()
         browser.remember_session = AsyncMock()
-        page = Page(browser, ready=False, loaded=True, **page)
+        page = Page(browser, **{"ready": False, "loaded": True, **page})
         account = browser.account
         async def counted(**options):
             self.accounts += 1
@@ -1129,6 +1130,47 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(self.accounts, 1)
         self.assertEqual(page.probes, 0)
+
+
+    async def test_warming_never_asks_qobuz(self):
+        # Warming runs right after a cold start, and its failures are dropped:
+        # Play reports them, asking then if it must.
+        for loaded in (True, False):
+            with self.subTest(loaded=loaded):
+                browser, page = self.window(probe=(503, 503), loaded=loaded)
+                browser.headless = True
+                self.companion.setup.phase = "ready"
+                with patch("driver.asyncio", QuickPolls()):
+                    await self.companion.warm_browser()
+                self.assertEqual(self.companion.metrics["warm_ready"], 0)
+                self.assertEqual(page.probes, 0)
+                self.assertEqual(page.navigations, 0)
+
+    async def test_starting_without_a_window_waits_for_the_player_without_asking_qobuz(self):
+        # The startup outside Chilpa waits for the player the way the sign-in
+        # waits for the user; its failure is reported without a status.
+        browser, page = self.window(signed_in_after=4, probe=(503, 503))
+        browser.headless = True
+        root = Path(self.temp.name)
+        args = SimpleNamespace(data=root / "run", cache=root / "run-cache", port=0, mode="native", firefox="",
+                               ffmpeg="/usr/bin/ffmpeg", profile=None, managed=False, headless=True)
+        started = []
+        async def start(companion, visible=False):
+            companion.browser = browser
+            started.append(companion)
+        account = browser.account
+        async def stopping(**options):
+            signed = await account(**options)
+            started[-1].stopping.set()
+            return signed
+        browser.account = stopping
+        trace = SimpleNamespace(note=unittest.mock.Mock())
+        with patch("companion.Companion.start_browser", start), patch("driver.asyncio", QuickPolls()), \
+                patch("companion.asyncio", QuickPolls()), self.minutes(), patch("companion.print", create=True):
+            await asyncio.wait_for(companion_run(args, trace), 30)
+        self.assertEqual(self.accounts, 4)
+        self.assertEqual(page.probes, 0)
+        self.assertEqual(page.navigations, 0)
 
 
 if __name__ == "__main__":

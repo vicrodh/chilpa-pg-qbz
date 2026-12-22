@@ -229,14 +229,20 @@ class Browser:
         )
         await self.wait_ready()
 
-    async def wait_ready(self):
+    async def wait_ready(self, *, probe=True):
         for _ in range(60):
             if await self.evaluate("!!window.__relay?.ready()"):
                 return
             await asyncio.sleep(0.1)
         if await self.evaluate("!!window.__zbq?.ready() && !window.__relay?.ready()"):
-            await self.blame(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
-        await self.blame(RuntimeError("Firefox player did not become ready"))
+            # Final for a preparation, which does not retry an expired session:
+            # Qobuz down is asked here, or never.
+            expired = BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
+            if probe:
+                await self.blame(expired)
+            raise expired
+        # A preparation retries this and asks Qobuz after its last attempt.
+        raise RuntimeError("Firefox player did not become ready")
 
     async def account(self, *, probe=True):
         """The signed-in account. `probe=False` where no session is the
