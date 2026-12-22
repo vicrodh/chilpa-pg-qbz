@@ -39,6 +39,8 @@ CALL_SECONDS = 17
 # An expired session is judged by polling the page for seconds; asked again
 # within this time, one look at the page answers.
 LAPSE_SECONDS = 60
+# A start that took longer is noted in playback.log.
+SLOW_SECONDS = 6
 # Warming may start Firefox, up to driver.STARTUP_SECONDS, and load the page.
 # Cut short it closes the Firefox another call may be waiting for.
 WARM_SECONDS = 60
@@ -73,6 +75,11 @@ FINAL_CAPTURE_ERRORS = {
     "This track is not available for full streaming",
     "Track duration is unavailable",
 }
+
+
+def token(account):
+    """The account's token, only ever compared."""
+    return ((account or {}).get("session") or {}).get("user_auth_token")
 
 
 async def tail(stream, limit=4096):
@@ -167,9 +174,15 @@ class Companion:
         self.session_at = 0
         # The account check under way, shared by everyone who asks meanwhile.
         self.check = None
+        # Whether that check was asked for because Qobuz rejected the token.
+        self.renewing = False
+        # The startup log, until the first account check ends.
+        self.trace = None
         # When a verified session was judged expired, until the account answers
         # or the user chooses something else.
         self.lapsed_at = None
+        # Whether Qobuz refused the account the player still shows.
+        self.refused = False
         self.browser_lock = asyncio.Lock()
         self.jobs = {}
         self.tickets = {}
@@ -235,9 +248,13 @@ class Companion:
         self.session_at = time.monotonic()
         return self.session
 
-    async def signed_in(self, deadline):
+    async def signed_in(self, deadline, refresh=False):
         """The account, from the one check everybody shares. A caller whose
-        time runs out leaves the check running for the next."""
+        time runs out leaves the check running for the next. `refresh` after
+        Qobuz rejected the token: the cached account holds the same one."""
+        if refresh:
+            self.session_at = float("-inf")
+            self.renewing = True
         if self.check is None or self.check.done():
             self.check = asyncio.create_task(self.check_account())
             # A check nobody waits for any more fails for the next to see.
@@ -254,11 +271,40 @@ class Companion:
         return account
 
     async def check_account(self):
+        started, held, outcome = time.monotonic(), self.session, "ready"
         try:
-            if self.recently_lapsed() and not await self.browser.evaluate("!!window.__relay?.ready()"):
+            if self.recently_lapsed() and (
+                    self.refused or not await self.browser.evaluate("!!window.__relay?.ready()")):
                 raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
-            return await self.account()
+            try:
+                account = await self.account()
+            except BrowserPageOperationError as error:
+                # Qobuz rejected the token, and then the player's own account
+                # check: `terms` names a script or network failure instead.
+                if (self.renewing or self.refused) and error.operation == "other" and not error.terms:
+                    self.expire("account_refused")
+                    raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings") from error
+                raise
+            took = round(time.monotonic() - started, 1)
+            if self.renewing:
+                self.record({"event": "session_renewed", "token": "same" if token(held) == token(account) else "new"})
+            elif took >= SLOW_SECONDS:
+                self.record({"event": "slow_start", "seconds": took})
+            return account
+        except (BrowserNotReady, asyncio.TimeoutError) as error:
+            outcome = type(error).__name__
+            self.record({"event": "session_not_ready", "seconds": round(time.monotonic() - started, 1),
+                         "reason": "page_loading" if isinstance(error, BrowserNotReady) else "no_answer"})
+            raise
+        except BaseException as error:
+            outcome = type(error).__name__
+            raise
         finally:
+            self.renewing = False
+            if self.trace:
+                # The first answer tells how the start ended; playback.log has the rest.
+                self.trace.note("account", outcome=outcome, seconds=round(time.monotonic() - started, 1))
+                self.trace = None
             if not self.stopping.is_set():
                 if self.idle_task:
                     self.idle_task.cancel()
@@ -269,11 +315,15 @@ class Companion:
         return (self.lapsed_at is not None and time.monotonic() - self.lapsed_at < LAPSE_SECONDS
                 and browser is not None and browser.process.returncode is None and browser.connected)
 
-    def expire(self):
+    def expire(self, evidence="player_loaded_without_account"):
         """The session was judged expired. Only a verified setup is marked as
         recoverable: a sign-out is not an expiry."""
+        if not self.recently_lapsed():
+            self.record({"event": "session_expired", "evidence": evidence})
         self.session = None
         if self.setup:
+            if not self.recently_lapsed():
+                self.refused = evidence == "account_refused"
             if self.setup.phase == "ready" or (self.lapsed_at is not None and not self.recently_lapsed()):
                 self.lapsed_at = time.monotonic()
             self.setup.phase = "login"
@@ -283,7 +333,9 @@ class Companion:
         again, unless the user chose something since."""
         if self.lapsed_at is not None and self.setup and self.setup.phase == "login":
             self.setup.phase = "ready"
+            self.record({"event": "session_ready_again"})
         self.lapsed_at = None
+        self.refused = False
         if self.last_error_code in ("qobuz_outage", "session_expired"):
             self.last_error = ""
             self.last_error_code = ""
@@ -364,7 +416,7 @@ class Companion:
             if request.path == "/session":
                 if self.setup and self.setup.phase in ("waiting", "checking"):
                     return web.json_response({"error": "Finish signing in first"}, status=409)
-                return web.json_response(await self.signed_in(deadline))
+                return web.json_response(await self.signed_in(deadline, body.get("refresh") is True))
             if request.path == "/resolve":
                 return await self.resolve(body, deadline)
             return web.json_response({"error": "Unknown operation"}, status=404)
@@ -1134,6 +1186,7 @@ class Companion:
 
 async def run(args, trace):
     companion = Companion(args)
+    companion.trace = trace
     trace.note("prepared")
     app = web.Application(client_max_size=65536)
     app.router.add_post("/session", companion.rpc)

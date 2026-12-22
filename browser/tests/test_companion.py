@@ -1351,6 +1351,96 @@ class ColdStartTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.companion.setup.phase, phase)
         self.assertEqual((page.expressions, page.probes), ([], 0))
 
+    async def test_a_renewal_reads_the_account_again_past_the_cache(self):
+        _, page = self.player()
+        reads = lambda: sum("__relay.account()" in expression for expression in page.expressions)
+        for _ in range(3):
+            await self.post("/session")
+        self.assertEqual(reads(), 1)
+        self.assertEqual((await self.post("/session", refresh=True))[0], 200)
+        self.assertEqual(reads(), 2)
+        await self.post("/session")
+        self.assertEqual(reads(), 2)
+        self.assertEqual((page.probes, page.navigations), (0, 0))
+
+    async def test_a_renewal_the_player_is_refused_too_is_an_expired_session(self):
+        # Qobuz rejected the token, and the player's own account check failed.
+        refused = driver.BrowserPageOperationError("window.__relay.account()", {"text": "Error: Firefox account validation failed"})
+        network = driver.BrowserPageOperationError("window.__relay.account()", {"text": "TypeError: NetworkError"})
+        for failure, refresh, expected, phase in ((refused, True, 401, "login"), (refused, False, 409, "ready"),
+                                                  (network, True, 409, "ready")):
+            with self.subTest(failure=failure.terms, refresh=refresh):
+                self.companion.session = self.companion.lapsed_at = None
+                self.companion.setup.phase = "ready"
+                _, page = self.player(account=failure, probe=(401, 200))
+                self.assertEqual((await self.post("/session", refresh=refresh))[0], expected)
+                self.assertEqual(self.companion.setup.phase, phase)
+                self.assertEqual(self.companion.setup.snapshot()["recoverable"], phase == "login")
+                if expected == 401:
+                    # For a minute the refusal stands without asking Qobuz.
+                    looks = len(page.expressions)
+                    for again in (False, True):
+                        self.assertEqual((await self.post("/session", refresh=again))[0], 401)
+                    self.assertEqual(len(page.expressions), looks)
+                    self.companion.lapsed_at -= 61
+                    self.assertEqual((await self.post("/session"))[0], 401)
+                    self.companion.lapsed_at -= 61
+                page.account = None
+                self.assertEqual((await self.post("/session"))[0], 200)
+                self.assertEqual(self.companion.setup.phase, "ready")
+
+    def noted(self):
+        lines = (self.companion.directory / "playback.log").read_text().splitlines()
+        return [json.loads(line.split(" ", 1)[1]) for line in lines]
+
+    async def test_the_log_says_what_happened_to_the_session_and_nothing_private(self):
+        secrets = {"user_auth_token": "token-one", "user_id": 90210, "display_name": "Somebody", "email": "a@b.example"}
+        trace = SimpleNamespace(note=unittest.mock.Mock())
+        self.companion.trace = trace
+        _, page = self.player(ready=False, loaded=False, probe=(401, 200))
+        await self.post("/session")
+        page.loaded = True
+        await self.post("/session")
+        await self.post("/session")
+        page.ready = True
+        await self.post("/session")
+        account = AsyncMock(return_value={"session": dict(secrets)})
+        browser = self.companion.browser
+        with patch.object(browser, "account", account):
+            await self.post("/session", refresh=True)
+            await self.post("/session", refresh=True)
+            account.return_value = {"session": dict(secrets, user_auth_token="token-two")}
+            await self.post("/session", refresh=True)
+        events = self.noted()
+        for event in events:
+            event.pop("seconds", None)
+        self.assertEqual(events, [
+            {"event": "session_not_ready", "reason": "page_loading"},
+            {"event": "session_expired", "evidence": "player_loaded_without_account"},
+            {"event": "session_ready_again"},
+            {"event": "session_renewed", "token": "new"},
+            {"event": "session_renewed", "token": "same"},
+            {"event": "session_renewed", "token": "new"},
+        ])
+        text = (self.companion.directory / "playback.log").read_text() + str(trace.note.mock_calls)
+        for private in [*map(str, secrets.values()), "token-two", self.companion.key, "http", str(self.temp.name)]:
+            self.assertNotIn(private, text)
+        # The startup log gets the first answer only.
+        trace.note.assert_called_once()
+        self.assertEqual(trace.note.call_args.args, ("account",))
+        self.assertEqual(trace.note.call_args.kwargs["outcome"], "BrowserNotReady")
+
+    async def test_the_log_says_a_start_was_slow(self):
+        self.player()
+        clock = [100.0]
+        async def account():
+            clock[0] += 14.2
+            return {"id": 7}
+        self.companion.account = account
+        with patch("companion.time", SimpleNamespace(monotonic=lambda: clock[0], strftime=time.strftime, gmtime=time.gmtime)):
+            self.assertEqual(await self.companion.signed_in(200), {"id": 7})
+        self.assertEqual(self.noted(), [{"event": "slow_start", "seconds": 14.2}])
+
     async def test_a_browser_slower_than_its_first_load_is_kept(self):
         # Firefox did not report the page complete in time; the page goes on
         # loading, and closing Firefox would only start it over.
