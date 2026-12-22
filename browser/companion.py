@@ -18,7 +18,8 @@ import sys
 import threading
 import time
 from aiohttp import web
-from driver import Browser, BrowserNotReady, BrowserQobuzOutage, BrowserSessionExpired, BrowserPageOperationError
+from driver import (Browser, BrowserNotReady, BrowserPageOperationError, BrowserQobuzOutage, BrowserSessionExpired,
+                    BrowserUnconfirmed)
 from pcm import header as wave_header
 from launch import external_environment, profile_for
 from startup_trace import StartupTrace
@@ -244,7 +245,8 @@ class Companion:
         if self.session and not refresh and time.monotonic() - self.session_at < 300:
             return self.session
         await self.start_browser()
-        self.session = await self.browser.account(probe=probe, may_reload=self.player_free)
+        self.session = await self.browser.account(
+            probe=probe, may_reload=self.player_free, explain=self.renewing or self.refused)
         self.session_at = time.monotonic()
         return self.session
 
@@ -278,12 +280,18 @@ class Companion:
                 raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
             try:
                 account = await self.account()
-            except BrowserPageOperationError as error:
-                # Qobuz rejected the token, and then the player's own account
-                # check: `terms` names a script or network failure instead.
-                if (self.renewing or self.refused) and error.operation == "other" and not error.terms:
-                    self.expire("account_refused")
-                    raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings") from error
+            except RuntimeError as error:
+                if (self.renewing or self.refused) and not isinstance(
+                        error, (BrowserNotReady, BrowserSessionExpired, BrowserQobuzOutage)):
+                    # Qobuz rejected the token. Only the same answer to the
+                    # player's own check is about the session: any other
+                    # failure passes, and says nothing of it.
+                    status = getattr(error, "status", 0)
+                    if status in (401, 403):
+                        self.expire("account_refused")
+                        raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings") from error
+                    self.record({"event": "session_unconfirmed", "type": type(error).__name__, "status": status})
+                    raise BrowserUnconfirmed("The account could not be checked") from error
                 raise
             took = round(time.monotonic() - started, 1)
             if self.renewing:
@@ -424,6 +432,10 @@ class Companion:
             # Nothing is known about the session yet: the setup stays as it is.
             return web.json_response(
                 {"code": "starting", "error": "Firefox is still starting. Try again in a moment."}, status=503)
+        except BrowserUnconfirmed:
+            # The setup and what the settings show stay as they are.
+            return web.json_response(
+                {"code": "unconfirmed", "error": "The account could not be checked. Try again in a moment."}, status=503)
         except BrowserSessionExpired:
             self.expire()
             self.last_error = "The Firefox session expired. Sign in again in the Qobuz settings."

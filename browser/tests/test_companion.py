@@ -1364,30 +1364,72 @@ class ColdStartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((page.probes, page.navigations), (0, 0))
 
     async def test_a_renewal_the_player_is_refused_too_is_an_expired_session(self):
-        # Qobuz rejected the token, and the player's own account check failed.
-        refused = driver.BrowserPageOperationError("window.__relay.account()", {"text": "Error: Firefox account validation failed"})
-        network = driver.BrowserPageOperationError("window.__relay.account()", {"text": "TypeError: NetworkError"})
-        for failure, refresh, expected, phase in ((refused, True, 401, "login"), (refused, False, 409, "ready"),
-                                                  (network, True, 409, "ready")):
-            with self.subTest(failure=failure.terms, refresh=refresh):
+        # Qobuz rejected the token, and then the player's own account check.
+        for status in (401, 403):
+            with self.subTest(status=status):
                 self.companion.session = self.companion.lapsed_at = None
                 self.companion.setup.phase = "ready"
-                _, page = self.player(account=failure, probe=(401, 200))
-                self.assertEqual((await self.post("/session", refresh=refresh))[0], expected)
-                self.assertEqual(self.companion.setup.phase, phase)
-                self.assertEqual(self.companion.setup.snapshot()["recoverable"], phase == "login")
-                if expected == 401:
-                    # For a minute the refusal stands without asking Qobuz.
-                    looks = len(page.expressions)
-                    for again in (False, True):
-                        self.assertEqual((await self.post("/session", refresh=again))[0], 401)
-                    self.assertEqual(len(page.expressions), looks)
-                    self.companion.lapsed_at -= 61
-                    self.assertEqual((await self.post("/session"))[0], 401)
-                    self.companion.lapsed_at -= 61
-                page.account = None
+                _, page = self.player(status=status, probe=(401, 200))
+                # Outside a renewal the same failure judges nothing.
+                self.assertEqual((await self.post("/session"))[0], 409)
+                self.assertEqual(self.companion.setup.phase, "ready")
+                self.assertEqual((await self.post("/session", refresh=True))[0], 401)
+                self.assertEqual(self.companion.setup.phase, "login")
+                self.assertTrue(self.companion.setup.snapshot()["recoverable"])
+                # For a minute the refusal stands without asking Qobuz.
+                looks = len(page.expressions)
+                for again in (False, True):
+                    self.assertEqual((await self.post("/session", refresh=again))[0], 401)
+                self.assertEqual(len(page.expressions), looks)
+                self.companion.lapsed_at -= 61
+                self.assertEqual((await self.post("/session"))[0], 401)
+                self.companion.lapsed_at -= 61
+                page.status = None
                 self.assertEqual((await self.post("/session"))[0], 200)
                 self.assertEqual(self.companion.setup.phase, "ready")
+
+    async def test_a_renewal_that_fails_in_passing_leaves_the_session_alone(self):
+        # Only a 401 or a 403 of the account check is about the session.
+        page_error = lambda text: driver.BrowserPageOperationError("window.__relay.account()", {"text": text})
+        failures = {
+            "429": dict(status=429), "500": dict(status=500), "520": dict(status=520),
+            "network": dict(account=page_error("TypeError: NetworkError")),
+            "not json": dict(account=page_error("SyntaxError: JSON.parse: unexpected character")),
+            "no identity": dict(account=page_error("Error: Account has no identity")),
+            "disconnected": dict(account=driver.BrowserDisconnected("closed")),
+        }
+        for name, failure in failures.items():
+            with self.subTest(failure=name):
+                self.companion.session = self.companion.lapsed_at = None
+                self.companion.last_error = ""
+                self.companion.setup.phase = "ready"
+                _, page = self.player(probe=(401, 200), **failure)
+                status, answer = await self.post("/session", refresh=True)
+                self.assertEqual((status, answer["code"]), (503, "unconfirmed"))
+                self.assertNotIn("ign in", answer["error"] + self.companion.last_error)
+                snapshot = self.companion.setup.snapshot()
+                self.assertEqual((snapshot["phase"], snapshot["recoverable"]), ("ready", False))
+                asked = sum("__relay.account()" in expression for expression in page.expressions)
+                self.assertEqual((asked, page.navigations), (1, 0))
+                # The next one is asked for real, and heals.
+                page.status = page.account = None
+                self.assertEqual((await self.post("/session", refresh=True))[0], 200)
+
+    async def test_a_passing_failure_does_not_renew_a_refusal(self):
+        # Refused a minute ago, and now Qobuz limits the check: nothing new is
+        # known, so the refusal is not judged again.
+        _, page = self.player(status=401, probe=(401, 200))
+        await self.post("/session", refresh=True)
+        self.companion.lapsed_at -= 61
+        page.status = 429
+        status, answer = await self.post("/session")
+        self.assertEqual((status, answer["code"]), (503, "unconfirmed"))
+        self.assertFalse(self.companion.recently_lapsed())
+        page.status = None
+        self.assertEqual((await self.post("/session"))[0], 200)
+        self.assertEqual(self.companion.setup.phase, "ready")
+        events = [event for event in self.noted() if event["event"] == "session_unconfirmed"]
+        self.assertEqual(events, [{"event": "session_unconfirmed", "type": "BrowserPageOperationError", "status": 429}])
 
     def noted(self):
         lines = (self.companion.directory / "playback.log").read_text().splitlines()

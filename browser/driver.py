@@ -27,6 +27,20 @@ PROBE = (
     "status('https://www.qobuz.com/api.json/0.2/user/get',{headers:{'X-App-Id':'798273057'}}),"
     "status('https://play.qobuz.com/',{method:'HEAD'})]));})()"
 )
+# The signed-in account, as the player's page reads it from Qobuz.
+ACCOUNT = "(async()=>JSON.stringify(await window.__relay.account()))()"
+# The same single request, asked after Qobuz rejected a read: an answer that
+# is not a success comes back as its HTTP status, which tells a refused session
+# from a passing failure. The page's fetch is watched only while account()
+# makes its request, before anything else can run. The token stays in the page.
+ACCOUNT_STATUS = (
+    "(async()=>{const real=window.fetch;let status=0,asked;"
+    "window.fetch=function(){const sent=real.apply(this,arguments);"
+    "sent.then(r=>{status=r.ok?0:r.status},()=>{});return sent;};"
+    "try{asked=window.__relay.account();}finally{window.fetch=real;}"
+    "try{return JSON.stringify(await asked);}"
+    "catch(error){if(status)return JSON.stringify({http:status});throw error;}})()"
+)
 # One answer serves every failure for this long.
 PROBE_SECONDS = 30
 # The probe's own bound, past the 2 s of its requests. An expired session is
@@ -68,8 +82,15 @@ class BrowserNotReady(RuntimeError):
     same question may be answered a moment later."""
 
 
+class BrowserUnconfirmed(RuntimeError):
+    """The account check failed for a reason that is not the session."""
+
+
 class BrowserPageOperationError(RuntimeError):
     """Classify a page error without retaining its text, URLs or account data."""
+    # What Qobuz answered the account check, where it was asked to say so.
+    status = 0
+
     def __init__(self, expression, details):
         super().__init__("Firefox page operation failed")
         self.operation = next((name for name in ("drain", "prepare", "metadata", "stop", "local", "seek", "ready")
@@ -284,22 +305,24 @@ class Browser:
         # A preparation retries this and asks Qobuz after its last attempt.
         raise BrowserNotReady("Firefox player did not become ready")
 
-    async def account(self, *, probe=True, may_reload=lambda: True):
+    async def account(self, *, probe=True, may_reload=lambda: True, explain=False):
         """The signed-in account. `probe=False` where no session is the
         ordinary state, as while the user signs in: a failure then asks
         nothing of Qobuz and reloads nothing, as before the probe existed.
         `may_reload` says, right before a reload, whether nothing else holds
-        the page."""
+        the page. `explain`, after Qobuz rejected the session, puts the HTTP
+        status of a failed check in the error."""
         if not await self.becomes_ready(READY_POLLS):
             if not probe:
                 raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
             await self.unready_account(may_reload)
         try:
-            return json.loads(
-                await self.evaluate(
-                    "(async()=>JSON.stringify(await window.__relay.account()))()"
-                )
-            )
+            account = json.loads(await self.evaluate(ACCOUNT_STATUS if explain else ACCOUNT))
+            if explain and "http" in account:
+                refused = BrowserPageOperationError(ACCOUNT, {})
+                refused.status = account["http"]
+                raise refused
+            return account
         except BrowserPageOperationError as error:
             if not probe:
                 raise

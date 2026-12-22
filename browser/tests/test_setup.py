@@ -439,10 +439,12 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
 
 class Page:
     """The player's page as evaluate() sees it, and Qobuz's answers to the probe.
-    `loaded`: the official player loaded; `ready`: with a signed-in session."""
+    `loaded`: the official player loaded; `ready`: with a signed-in session.
+    `status`: what Qobuz answers the player's own account check, if not 200."""
 
-    def __init__(self, browser, *, ready=True, loaded=True, probe=(401, 200), account=None, reloaded=None):
+    def __init__(self, browser, *, ready=True, loaded=True, probe=(401, 200), account=None, reloaded=None, status=None):
         self.ready, self.loaded, self.probe, self.account, self.reloaded = ready, loaded, probe, account, reloaded
+        self.status = status
         self.expressions = []
         self.navigations = 0
         browser.evaluate = self.evaluate
@@ -468,6 +470,10 @@ class Page:
                 raise self.probe
             return self.probe if isinstance(self.probe, str) else json.dumps(list(self.probe))
         if "__relay.account()" in expression:
+            if self.status and expression == getattr(driver, "ACCOUNT_STATUS", None):
+                return json.dumps({"http": self.status})
+            if self.status:
+                raise BrowserPageOperationError(expression, {"text": "Error: Firefox account validation failed"})
             if self.account:
                 raise self.account
             return json.dumps({"id": 7})
@@ -744,6 +750,49 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(BrowserNotReady):
                 await browser.account()
         self.assertEqual((page.probes, page.navigations), (1, 1))
+
+    @unittest.skipUnless(shutil.which("node"), "runs the page's own scripts with Node")
+    def test_the_account_check_says_the_status_and_changes_nothing_else(self):
+        # The player's own account(), from capture.js: one request, its status
+        # when it is not a success, and the page's fetch left as it was.
+        script = """
+const fs = require("node:fs");
+const [status, body] = JSON.parse(process.argv[1]), calls = [];
+globalThis.window = globalThis;
+globalThis.MediaSource = class { addSourceBuffer() {} endOfStream() {} };
+globalThis.SourceBuffer = class { appendBuffer() {} abort() {} remove() {} };
+globalThis.HTMLMediaElement = class {};
+const state = {user: {token: "page-token"}};
+const root = {__reactFiberX: {memoizedProps: {store: {getState: () => state, dispatch() {}}}}};
+globalThis.document = {getElementById: () => root};
+const page = globalThis.fetch = async (url, options) => {
+  calls.push(url);
+  if (!status) throw new TypeError("NetworkError");
+  return new Response(body, {status});
+};
+(0, eval)(fs.readFileSync(process.argv[2], "utf8"));
+(async () => {
+  let answer = null, error = null;
+  try { answer = await (%s); } catch (failure) { error = String(failure); }
+  console.log(JSON.stringify({answer, error, calls: calls.length, kept: globalThis.fetch === page}));
+})();
+""" % getattr(driver, "ACCOUNT_STATUS", "Promise.reject(new Error('no script'))")
+        capture = str(Path(driver.__file__).with_name("capture.js"))
+        for status, body in ((200, '{"id":7}'), (401, "secret"), (403, "secret"), (429, "secret"), (500, "secret"),
+                             (200, "<html>"), (200, "{}"), (0, "")):
+            with self.subTest(status=status, body=body):
+                run = subprocess.run(["node", "-e", script, json.dumps([status, body]), capture],
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                output = json.loads(run.stdout)
+                self.assertEqual((output["calls"], output["kept"]), (1, True))
+                if body == '{"id":7}':
+                    self.assertEqual(json.loads(output["answer"])["session"]["user_id"], 7)
+                elif status >= 400:
+                    self.assertEqual(json.loads(output["answer"]), {"http": status})
+                else:
+                    self.assertIsNone(output["answer"])
+                    self.assertTrue(output["error"])
 
     @unittest.skipUnless(shutil.which("node"), "runs the probe's own script with Node")
     def test_the_probe_gives_up_on_a_hanging_qobuz_within_its_bound(self):
