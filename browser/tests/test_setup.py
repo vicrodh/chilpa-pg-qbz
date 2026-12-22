@@ -595,6 +595,23 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.wait_for(browser.account(), 5)
                 self.assertEqual(page.navigations, 0)
 
+    async def test_without_a_window_the_page_is_loaded_once_per_answer_of_qobuz(self):
+        # A page that stays unloaded: four failures within thirty seconds share
+        # one answer of Qobuz and one reload, not one reload each.
+        browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200))
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            for _ in range(4):
+                with self.assertRaises(BrowserSessionExpired):
+                    await browser.account()
+            self.assertEqual((page.probes, page.navigations), (1, 1))
+            # A fresh answer, thirty seconds later, allows one more.
+            asked, answers = browser.probed
+            browser.probed = (asked - driver.PROBE_SECONDS - 1, answers)
+            for _ in range(2):
+                with self.assertRaises(BrowserSessionExpired):
+                    await browser.account()
+        self.assertEqual((page.probes, page.navigations), (2, 2))
+
     async def test_without_a_window_a_page_that_did_not_load_is_loaded_once_more(self):
         # The page left by an earlier failure, while Qobuz serves the player now.
         browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200), reloaded=(True, True))

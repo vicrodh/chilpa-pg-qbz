@@ -76,6 +76,7 @@ class Browser:
         self.instance = None
         self.ws = None
         self.probed = None
+        self.reloaded = None
 
     async def command(self, method, params):
         async with self.lock:
@@ -274,7 +275,11 @@ class Browser:
         ready is an expired session, unless Qobuz is down."""
         if self.headless and not await self.evaluate("!!window.__zbq?.ready()"):
             answers = await self.probe()
-            if not await self.outage() and 200 <= answers[1] < 400:
+            asked = self.probed[0]
+            # One reload per answer of Qobuz: the failures that share an answer
+            # share its reload.
+            if not await self.outage() and 200 <= answers[1] < 400 and self.reloaded != asked:
+                self.reloaded = asked
                 await self.command(
                     "browsingContext.navigate",
                     {
