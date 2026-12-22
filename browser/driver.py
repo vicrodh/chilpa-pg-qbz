@@ -21,7 +21,7 @@ QOBUZ_OUTAGE_STATUSES = (502, 503, 504)
 # Qobuz up answers them 4xx and 2xx; only 502, 503 and 504 count. A request
 # that fails, for any reason, answers 0, which claims nothing.
 PROBE = (
-    "(async()=>{const signal=AbortSignal.timeout(5000);"
+    "(async()=>{const signal=AbortSignal.timeout(2000);"
     "const status=(url,options)=>fetch(url,{cache:'no-store',signal,...options}).then(r=>r.status,()=>0);"
     "return JSON.stringify(await Promise.all(["
     "status('https://www.qobuz.com/api.json/0.2/user/get',{headers:{'X-App-Id':'798273057'}}),"
@@ -29,8 +29,10 @@ PROBE = (
 )
 # One answer serves every failure for this long.
 PROBE_SECONDS = 30
-# The probe's own bound, past the 5 s of its requests.
-PROBE_WAIT = 8
+# The probe's own bound, past the 2 s of its requests. A failed /session
+# answers after 6 s of polling and this: 8.5 s, inside the host's 10 s
+# (src/access/transport.rs). A Qobuz slower than 2 s answers 0: no claim.
+PROBE_WAIT = 2.5
 
 
 class BrowserQobuzOutage(RuntimeError):

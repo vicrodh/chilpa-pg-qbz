@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 import unittest.mock
@@ -667,6 +668,55 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(RuntimeError):
                         await browser.account()
                 self.assertEqual(page.navigations, 0)
+
+    async def test_a_failed_session_check_answers_inside_the_hosts_ten_seconds(self):
+        # A warm player whose session expired, while the API hangs: the host
+        # gives /session 10 s (src/access/transport.rs), so the polling and
+        # the probe must answer inside it, with room for the rest.
+        class Clock:
+            """The driver's asyncio, adding up its pauses instead of taking them."""
+            slept = 0
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+            async def sleep(self, delay, result=None):
+                Clock.slept += delay
+                await real_sleep(0)
+                return result
+        async def hangs():
+            await asyncio.Event().wait()
+        browser, page = self.browser(headless=True, ready=False, loaded=True, probe=hangs)
+        started = time.monotonic()
+        with patch("driver.asyncio", Clock()):
+            with self.assertRaises(BrowserSessionExpired):
+                await browser.account()
+        took = Clock.slept + time.monotonic() - started
+        self.assertEqual(page.probes, 1)
+        self.assertLessEqual(took, 9, "6 s of polling and the probe leave no room under 10 s")
+
+    @unittest.skipUnless(shutil.which("node"), "runs the probe's own script with Node")
+    def test_the_probe_gives_up_on_a_hanging_qobuz_within_its_bound(self):
+        # The page's own abort ends the requests before Python stops waiting,
+        # so the question leaves nothing running in the page.
+        script = """
+const calls = [];
+globalThis.fetch = (url, options) => new Promise((_, reject) => {
+  calls.push(url);
+  options.signal.addEventListener("abort", () => reject(options.signal.reason));
+});
+// Node does not wait for AbortSignal.timeout's timer; a page does.
+const alive = setInterval(() => {}, 1000), started = Date.now();
+(async () => {
+  const result = JSON.parse(await (%s));
+  clearInterval(alive);
+  console.log(JSON.stringify({result, took: Date.now() - started, calls}));
+})();
+""" % driver.PROBE
+        run = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        output = json.loads(run.stdout)
+        self.assertEqual(output["result"], [0, 0])
+        self.assertEqual(len(output["calls"]), 2)
+        self.assertLess(output["took"], driver.PROBE_WAIT * 1000)
 
     @unittest.skipUnless(shutil.which("node"), "runs the probe's own script with Node")
     def test_the_probe_asks_qobuz_without_the_session_and_reads_failures_as_no_answer(self):
