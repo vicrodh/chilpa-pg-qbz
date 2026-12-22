@@ -216,7 +216,7 @@ class Companion:
         if self.session and not refresh and time.monotonic() - self.session_at < 300:
             return self.session
         await self.start_browser()
-        self.session = await self.browser.account(reload=not self.preparing.locked())
+        self.session = await self.browser.account()
         self.session_at = time.monotonic()
         return self.session
 
@@ -700,9 +700,6 @@ class Companion:
                             "Track preparation exceeded three minutes"
                         )
                     if time.monotonic() - delivered > STALL_SECONDS:
-                        outage = getattr(self.browser, "request_outage", None)
-                        if outage:
-                            raise BrowserQobuzOutage(outage)
                         raise RuntimeError("The player stopped delivering media")
                     await asyncio.sleep(0.002 if value["data"] else 0.04)
                 captured = True
@@ -715,9 +712,6 @@ class Companion:
                     if captured:
                         raise
             if process is None:
-                outage = getattr(self.browser, "request_outage", None)
-                if outage:
-                    raise BrowserQobuzOutage(outage)
                 raise RuntimeError("The player delivered no lossless audio")
             process.stdin.close()
             decoded = await asyncio.wait_for(collector, 15)
