@@ -690,16 +690,18 @@ class SlowLoadTests(unittest.IsolatedAsyncioTestCase):
         page.probe = (401, 200)
         self.assertLess(await self.ask(browser, page, 300), 120)
 
-    async def test_an_answer_of_qobuz_kept_from_before_does_not_bring_a_reload_forward(self):
-        # Asked while a load was slow, used after it finished without a player.
+    async def test_a_load_by_a_preparation_counts_for_the_distance_too(self):
         browser, page = await self.cold(loads=3, boots=10**6)
         while page.navigations < 6:
             await self.ask(browser, page, 0.1)
             self.assertLess(page.now, 5000)
-        page.loads = 85
-        self.assertIsNone(await self.ask(browser, page, 600))
+        self.assertIsNone(await self.ask(browser, page, 60))
+        self.assertEqual(page.navigations, 6)
+        with self.assertRaises(BrowserNotReady):
+            await browser.reset_player()
+        self.assertIsNone(await self.ask(browser, page, 200))
         gaps = [b - a for a, b in zip(page.loaded_at, page.loaded_at[1:])]
-        self.assertGreaterEqual(min(gaps[4:]), 90, gaps)
+        self.assertGreaterEqual(gaps[6], 90, gaps)
 
     async def test_an_account_that_answers_starts_the_count_anew(self):
         browser, page = await self.cold(loads=3, boots=10**6)
