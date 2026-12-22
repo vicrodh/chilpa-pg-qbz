@@ -822,8 +822,9 @@ class Companion:
             self.record(event)
             raise
         except Exception as error:
-            if isinstance(error, BrowserPageOperationError) and len(self.metrics["page_errors"]) < 8:
-                self.metrics["page_errors"].append({"operation": error.operation, "terms": error.terms})
+            page_error = error.__cause__ if isinstance(error, BrowserQobuzOutage) else error
+            if isinstance(page_error, BrowserPageOperationError) and len(self.metrics["page_errors"]) < 8:
+                self.metrics["page_errors"].append({"operation": page_error.operation, "terms": page_error.terms})
             if isinstance(error, BrowserSessionExpired):
                 self.session = None
                 if self.setup:

@@ -957,6 +957,16 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expressions.count(driver.PROBE), 1)
         self.companion.browser = None
 
+    async def test_a_page_error_explained_by_an_outage_still_counts_as_a_page_error(self):
+        self.asking_browser(503)
+        failure = driver.BrowserPageOperationError("window.__relay.prepare()", {"text": "TypeError: null"})
+        self.companion.capture = AsyncMock(side_effect=failure)
+        job = Job("42", 27, "fixture", self.companion.cache / "fixture.wav")
+        await self.companion.prepare(job)
+        self.assertEqual((job.error_code, job.error_status), ("qobuz_outage", 503))
+        self.assertEqual(self.companion.metrics["page_errors"], [{"operation": "prepare", "terms": ["TypeError", "null"]}])
+        self.companion.browser = None
+
     async def test_qobuz_is_not_asked_after_an_expired_session_or_a_final_failure(self):
         for failure, code in ((BrowserSessionExpired("fixture"), "session_expired"),
                               (RuntimeError("The browser returned an incomplete preview"), "track_stream_mismatch"),
