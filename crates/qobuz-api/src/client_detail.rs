@@ -41,13 +41,7 @@ impl QobuzClient {
     if let Some(language) = language {
       params.push(("language", language.to_string()));
     }
-    let response = self
-      .http()?
-      .get(&url)
-      .headers(self.authenticated_headers().await?)
-      .query(&params)
-      .send()
-      .await?;
+    let response = self.read(self.http()?.get(&url).query(&params), true).await?;
     let status = response.status().as_u16();
     let retry_after = response
       .headers()
@@ -250,7 +244,7 @@ impl QobuzClient {
       )
       .await?;
     log::debug!("[API] get_artist_basic({}) status={}", artist_id, http_response.status());
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
@@ -289,7 +283,7 @@ impl QobuzClient {
       )
       .await?;
     log::debug!("[API] get_artist_detail({}) status={}", artist_id, http_response.status());
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
@@ -344,7 +338,7 @@ impl QobuzClient {
       with_albums,
       http_response.status()
     );
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
@@ -362,7 +356,7 @@ impl QobuzClient {
       )
       .await?;
     log::debug!("[API] get_playlist_track_ids({}) status={}", playlist_id, http_response.status());
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
     let result: PlaylistWithTrackIds = qobuz_models::artist_display::from_catalog_value(response)?;
     log::info!(
       "[API] get_playlist_track_ids({}) — {} track IDs",
@@ -404,23 +398,19 @@ impl QobuzClient {
   /// `track_ids.len() <= 50` — `get_tracks_batch` handles that.
   pub(crate) async fn get_tracks_batch_chunk(&self, track_ids: &[u64]) -> Result<Vec<Track>> {
     let url = endpoints::build_url(paths::TRACK_GET_LIST);
-    let headers = self.api_headers().await?;
-
     let body = serde_json::json!({ "tracks_id": track_ids });
     log::debug!("[API] get_tracks_batch POST ({} IDs)", track_ids.len());
 
-    let http_response = self.http()?.post(&url).headers(headers).json(&body).send().await?;
+    let http_response = self.read(self.http()?.post(&url).json(&body), false).await?;
 
     let status = http_response.status();
     log::debug!("[API] get_tracks_batch POST status={}", status);
 
-    let value: Value = http_response.json().await?;
+    let value: Value = json_of(http_response).await?;
 
     // Response: { "tracks": { "total": N, "items": [...] } }
     let items = value.get("tracks").and_then(|t| t.get("items")).ok_or_else(|| {
-      let preview =
-        serde_json::to_string(&value).unwrap_or_default().chars().take(500).collect::<String>();
-      ApiError::ApiResponse(format!("Missing tracks.items in getList response: {}", preview))
+      ApiError::ApiResponse("Missing tracks.items in getList response".to_string())
     })?;
 
     let tracks: Vec<Track> = qobuz_models::artist_display::from_catalog_value(items.clone())?;
@@ -452,7 +442,7 @@ impl QobuzClient {
       )
       .await?;
     log::debug!("[API] get_playlist({}) status={}", playlist_id, http_response.status());
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
     let mut playlist: Playlist = qobuz_models::artist_display::from_catalog_value(response)?;
 
     // Fetch remaining pages concurrently
@@ -471,39 +461,21 @@ impl QobuzClient {
           total
         );
 
-        // Prepare headers and per-page signatures for concurrent requests
-        let headers = self.api_headers().await?;
-
-        // Offline gate checked ONCE for the whole page batch (the
-        // first page above already passed through it) — not inside
-        // the per-page loop.
-        let gated_http = self.http()?;
-
         // Launch all page requests concurrently
         let futures: Vec<_> = offsets
           .iter()
           .map(|&offset| {
-            let http = gated_http;
             let url = &url;
-            let headers = headers.clone();
-            let pid = playlist_id.to_string();
-            let limit = PAGE_SIZE.to_string();
-            let offset_str = offset.to_string();
+            let query = [
+              ("playlist_id", playlist_id.to_string()),
+              ("limit", PAGE_SIZE.to_string()),
+              ("offset", offset.to_string()),
+              ("extra", "tracks".to_string()),
+            ];
             async move {
-              let resp = http
-                .get(url)
-                .headers(headers)
-                .query(&[
-                  ("playlist_id", pid.as_str()),
-                  ("limit", limit.as_str()),
-                  ("offset", offset_str.as_str()),
-                  ("extra", "tracks"),
-                ])
-                .send()
-                .await?;
-              let value: Value = resp.json().await?;
+              let value = json_of(self.signed_get(url, "playlistget", &query).await?).await?;
               let page: Playlist = qobuz_models::artist_display::from_catalog_value(value)?;
-              Ok::<_, anyhow::Error>((offset, page))
+              Ok::<_, ApiError>((offset, page))
             }
           })
           .collect();

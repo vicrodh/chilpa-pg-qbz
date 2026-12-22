@@ -20,7 +20,7 @@ impl QobuzClient {
       return Err(ApiError::ApiResponse(format!("get_album({}) status {}", album_id, status)));
     }
 
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -46,7 +46,7 @@ impl QobuzClient {
     let params: Vec<(&str, String)> = query.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     let http_response = self.signed_get(&url, "albumgetFeatured", &params).await?;
     log::debug!("[API] get_featured_albums({}) status={}", featured_type, http_response.status());
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     let albums = response
       .get("albums")
@@ -73,15 +73,14 @@ impl QobuzClient {
     let offset_str = offset.to_string();
 
     let http_response = self
-      .http()?
-      .get(&url)
-      .headers(self.authenticated_headers().await?)
-      .query(&[
-        ("type", release_type),
-        ("limit", limit_str.as_str()),
-        ("offset", offset_str.as_str()),
-      ])
-      .send()
+      .read(
+        self.http()?.get(&url).query(&[
+          ("type", release_type),
+          ("limit", limit_str.as_str()),
+          ("offset", offset_str.as_str()),
+        ]),
+        true,
+      )
       .await?;
 
     let status = http_response.status();
@@ -98,10 +97,6 @@ impl QobuzClient {
 
     let body_text = http_response.text().await?;
     if !status.is_success() {
-      log::warn!(
-        "[API] get_release_watch non-success body (first 400 chars): {}",
-        body_text.chars().take(400).collect::<String>()
-      );
       return Err(ApiError::ApiResponse(format!("get_release_watch status {}", status)));
     }
 
@@ -137,11 +132,7 @@ impl QobuzClient {
     }
     let items: Vec<Album> =
       qobuz_models::artist_display::from_catalog_value(items_value).map_err(|e| {
-        log::warn!(
-          "[API] get_release_watch items parse error: {}. Body (first 600 chars): {}",
-          e,
-          body_text.chars().take(600).collect::<String>()
-        );
+        log::warn!("[API] get_release_watch items parse error: {}", e);
         ApiError::ApiResponse(format!("get_release_watch items parse: {}", e))
       })?;
 
@@ -162,13 +153,8 @@ impl QobuzClient {
   /// the legacy api client.
   pub async fn get_album_suggest(&self, album_id: &str) -> Result<AlbumSuggestResponse> {
     let url = endpoints::build_url(paths::ALBUM_SUGGEST);
-    let http_response = self
-      .http()?
-      .get(&url)
-      .headers(self.api_headers().await?)
-      .query(&[("album_id", album_id)])
-      .send()
-      .await?;
+    let http_response =
+      self.read(self.http()?.get(&url).query(&[("album_id", album_id)]), false).await?;
     let status = http_response.status();
     if status.is_server_error() {
       return Err(ApiError::ServerError(status.as_u16()));
@@ -176,7 +162,7 @@ impl QobuzClient {
     if !status.is_success() {
       return Err(ApiError::ApiResponse(format!("get_album_suggest({album_id}) status {status}")));
     }
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -208,13 +194,7 @@ impl QobuzClient {
         "listened_tracks_ids": listened_track_ids,
         "track_to_analysed": tracks_to_analyse,
     });
-    let http_response = self
-      .http()?
-      .post(&url)
-      .headers(self.authenticated_headers().await?)
-      .json(&body)
-      .send()
-      .await?;
+    let http_response = self.read(self.http()?.post(&url).json(&body), true).await?;
     let status = http_response.status();
     if status.is_server_error() {
       return Err(ApiError::ServerError(status.as_u16()));
@@ -222,7 +202,7 @@ impl QobuzClient {
     if !status.is_success() {
       return Err(ApiError::ApiResponse(format!("get_dynamic_suggest status {status}")));
     }
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
     Ok(qobuz_models::lenient::parse_items_array(&response, "tracks", "dynamic-suggest track"))
   }
 
@@ -244,13 +224,7 @@ impl QobuzClient {
 
   pub(crate) async fn get_radio(&self, path: &str, key: &str, id: &str) -> Result<RadioResponse> {
     let url = endpoints::build_url(path);
-    let http_response = self
-      .http()?
-      .get(&url)
-      .headers(self.authenticated_headers().await?)
-      .query(&[(key, id)])
-      .send()
-      .await?;
+    let http_response = self.read(self.http()?.get(&url).query(&[(key, id)]), true).await?;
     let status = http_response.status();
     if status.is_server_error() {
       return Err(ApiError::ServerError(status.as_u16()));
@@ -258,7 +232,7 @@ impl QobuzClient {
     if !status.is_success() {
       return Err(ApiError::ApiResponse(format!("get_radio({path}, {id}) status {status}")));
     }
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -280,7 +254,7 @@ impl QobuzClient {
       )
       .await?;
     log::debug!("[API] get_genres(parent={:?}) status={}", parent_id, http_response.status());
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     let genres = response
       .get("genres")
@@ -311,17 +285,11 @@ impl QobuzClient {
       )
       .await?;
     log::info!("[API] get_discover_index genre_ids={:?} status={}", query, http_response.status());
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     // Debug: log the response structure
     if let Some(obj) = response.as_object() {
       log::info!("Discover API response keys: {:?}", obj.keys().collect::<Vec<_>>());
-      if let Some(err) = obj.get("message") {
-        log::error!("Discover API error: {:?}", err);
-      }
-      if let Some(code) = obj.get("code") {
-        log::error!("Discover API error code: {:?}", code);
-      }
     }
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
@@ -363,7 +331,7 @@ impl QobuzClient {
       query,
       http_response.status()
     );
-    let response: serde_json::Value = http_response.json().await?;
+    let response: serde_json::Value = json_of(http_response).await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
@@ -404,15 +372,16 @@ impl QobuzClient {
     log::debug!("[API] get_discover_playlists URL: {} query: {:?}", url, query);
 
     // First get raw JSON to debug structure
-    let raw_response: serde_json::Value = self
-      .signed_get_auth(
-        &url,
-        "discoverplaylists",
-        &query.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(),
-      )
-      .await?
-      .json()
-      .await?;
+    let raw_response: serde_json::Value = json_of(
+      self
+        .signed_get_auth(
+          &url,
+          "discoverplaylists",
+          &query.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(),
+        )
+        .await?,
+    )
+    .await?;
 
     log::debug!(
       "[API] get_discover_playlists raw response keys: {:?}",
@@ -421,12 +390,8 @@ impl QobuzClient {
 
     // Try to parse as expected structure
     let response: DiscoverPlaylistsResponse =
-      qobuz_models::artist_display::from_catalog_value(raw_response.clone()).map_err(|e| {
+      qobuz_models::artist_display::from_catalog_value(raw_response).map_err(|e| {
         log::error!("[API] Failed to parse discover playlists response: {}", e);
-        log::error!(
-          "[API] Raw response: {}",
-          serde_json::to_string_pretty(&raw_response).unwrap_or_default()
-        );
         e
       })?;
 
@@ -442,7 +407,7 @@ impl QobuzClient {
     let http_response = self.signed_get_auth(&url, "playlistgetTags", &[]).await?;
     log::info!("[API] get_playlist_tags status={}", http_response.status());
 
-    let raw: PlaylistTagsResponse = http_response.json().await?;
+    let raw: PlaylistTagsResponse = checked(http_response)?.json().await?;
 
     // Get current locale (e.g., "en", "es", "fr", "de")
     let locale = self.locale().await;
@@ -487,7 +452,7 @@ impl QobuzClient {
       return Err(ApiError::ApiResponse(format!("get_track({}) status {}", track_id, status)));
     }
 
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 }

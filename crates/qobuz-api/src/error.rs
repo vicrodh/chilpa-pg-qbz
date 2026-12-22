@@ -2,6 +2,10 @@
 
 use thiserror::Error;
 
+/// What a 401 says to the user.
+pub(crate) const REJECTED: &str =
+  "Qobuz did not accept the session (HTTP 401). Sign in with Firefox in the Qobuz plugin settings.";
+
 #[derive(Error, Debug)]
 pub enum ApiError {
   #[error("Authentication failed: {0}")]
@@ -42,6 +46,11 @@ pub enum ApiError {
   /// the IP edge-blocked. Clears itself after a cooldown. See [`crate::forbidden_breaker`].
   #[error("Temporarily backing off after repeated 403s ({0}s remaining)")]
   ForbiddenCircuitOpen(u64),
+
+  /// The service rejected the session and the browser that would renew it is
+  /// still starting: the same read may work moments later.
+  #[error("Firefox is still starting. Try again in a moment.")]
+  SessionPending,
 
   #[error("Offline mode is active - Qobuz services are disabled")]
   OfflineMode,

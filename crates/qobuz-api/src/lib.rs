@@ -17,6 +17,7 @@ pub mod signing;
 
 // Re-export main types
 pub use client::QobuzClient;
+pub use client_read::SessionRenewal;
 pub use error::{ApiError, Result};
 pub use link_resolver::{resolve_link, LinkResolverError, ResolvedLink};
 pub use lyrics::{
@@ -31,6 +32,10 @@ mod client_detail;
 mod client_headers;
 mod client_labels;
 mod client_library;
+mod client_read;
+#[cfg(test)]
+#[path = "checks/client_read_tests.rs"]
+mod client_read_tests;
 mod client_search;
 mod client_streaming;
 #[cfg(test)]

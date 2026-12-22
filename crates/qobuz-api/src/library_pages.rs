@@ -32,18 +32,7 @@ fn page_size(limit: u32) -> Result<()> {
 }
 
 fn status_result(status: StatusCode, retry_after: Option<&str>) -> Result<()> {
-  match status {
-    StatusCode::UNAUTHORIZED => Err(ApiError::AuthenticationError("Library needs sign-in".into())),
-    StatusCode::FORBIDDEN => Err(ApiError::Forbidden(String::new())),
-    StatusCode::TOO_MANY_REQUESTS => {
-      Err(ApiError::RateLimited(retry_after.and_then(|text| text.parse().ok()).unwrap_or(30)))
-    }
-    status if status.is_server_error() => Err(ApiError::ServerError(status.as_u16())),
-    status if !status.is_success() => {
-      Err(ApiError::ApiResponse(format!("Library returned HTTP {}", status.as_u16())))
-    }
-    _ => Ok(()),
-  }
+  crate::client_read::status_error("Library", status, retry_after).map_or(Ok(()), Err)
 }
 
 fn append_chunk(buffer: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
@@ -197,12 +186,7 @@ impl LibraryPage {
 impl QobuzClient {
   pub async fn library_revisions(&self) -> Result<LibraryRevisions> {
     self.forbidden_guard()?;
-    let response = self
-      .http()?
-      .get(endpoints::build_url("/user/lastUpdate"))
-      .headers(self.authenticated_headers().await?)
-      .send()
-      .await?;
+    let response = self.read(self.http()?.get(endpoints::build_url("/user/lastUpdate")), true).await?;
     self.note_forbidden_status(response.status());
     parse_revisions(read_response(response).await?)
   }
@@ -220,19 +204,13 @@ impl QobuzClient {
     self.forbidden_guard()?;
     let timestamp = get_timestamp();
     let signature = sign_get_favorites(timestamp, &self.secret().await?);
-    let response = self
-      .http()?
-      .get(endpoints::build_url(paths::FAVORITE_GET_USER_FAVORITES))
-      .headers(self.authenticated_headers().await?)
-      .query(&[
+    let response = self.read(self.http()?.get(endpoints::build_url(paths::FAVORITE_GET_USER_FAVORITES)).query(&[
         ("type", kind.to_owned()),
         ("limit", limit.to_string()),
         ("offset", offset.to_string()),
         ("request_ts", timestamp.to_string()),
         ("request_sig", signature),
-      ])
-      .send()
-      .await?;
+      ]), true).await?;
     self.note_forbidden_status(response.status());
     LibraryPage::parse(read_response(response).await?, kind, limit, offset)
   }
@@ -248,17 +226,11 @@ impl QobuzClient {
       return Err(invalid("unknown purchase collection"));
     }
     self.forbidden_guard()?;
-    let response = self
-      .http()?
-      .get(endpoints::build_url(paths::PURCHASE_GET_USER_PURCHASES))
-      .headers(self.authenticated_headers().await?)
-      .query(&[
+    let response = self.read(self.http()?.get(endpoints::build_url(paths::PURCHASE_GET_USER_PURCHASES)).query(&[
         ("type", kind.to_owned()),
         ("limit", limit.to_string()),
         ("offset", offset.to_string()),
-      ])
-      .send()
-      .await?;
+      ]), true).await?;
     self.note_forbidden_status(response.status());
     LibraryPage::parse(read_response(response).await?, kind, limit, offset)
   }

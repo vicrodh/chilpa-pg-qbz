@@ -5,11 +5,9 @@ impl QobuzClient {
     let url = endpoints::build_url(paths::LABEL_PAGE);
 
     log::debug!("[API] get_label_page({})", label_id);
-    let response: serde_json::Value = self
-      .signed_get(&url, "labelpage", &[("label_id", label_id.to_string())])
-      .await?
-      .json()
-      .await?;
+    let response: serde_json::Value =
+      json_of(self.signed_get(&url, "labelpage", &[("label_id", label_id.to_string())]).await?)
+        .await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
@@ -40,11 +38,10 @@ impl QobuzClient {
   pub async fn get_award_page(&self, award_id: &str) -> Result<qobuz_models::AwardPageData> {
     let url = endpoints::build_url(paths::AWARD_PAGE);
     log::debug!("[API] get_award_page({})", award_id);
-    let response: serde_json::Value = self
-      .signed_get_auth(&url, "awardpage", &[("award_id", award_id.to_string())])
-      .await?
-      .json()
-      .await?;
+    let response: serde_json::Value = json_of(
+      self.signed_get_auth(&url, "awardpage", &[("award_id", award_id.to_string())]).await?,
+    )
+    .await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -75,10 +72,6 @@ impl QobuzClient {
     let status = http_response.status();
     let body_text = http_response.text().await?;
     if !status.is_success() {
-      log::warn!(
-        "[API] get_award_albums non-success body (first 400 chars): {}",
-        body_text.chars().take(400).collect::<String>()
-      );
       return Err(ApiError::ApiResponse(format!("get_award_albums status {}", status)));
     }
     let response: serde_json::Value = serde_json::from_str(&body_text)?;
@@ -106,11 +99,7 @@ impl QobuzClient {
     }
     let items: Vec<Album> =
       qobuz_models::artist_display::from_catalog_value(items_value).map_err(|e| {
-        log::warn!(
-          "[API] get_award_albums items parse error: {}. Body (first 600 chars): {}",
-          e,
-          body_text.chars().take(600).collect::<String>()
-        );
+        log::warn!("[API] get_award_albums items parse error: {}", e);
         ApiError::ApiResponse(format!("get_award_albums items parse: {}", e))
       })?;
 
@@ -131,15 +120,16 @@ impl QobuzClient {
     let url = endpoints::build_url(paths::LABEL_EXPLORE);
 
     log::debug!("[API] get_label_explore(limit={}, offset={})", limit, offset);
-    let response: serde_json::Value = self
-      .signed_get(
-        &url,
-        "labelexplore",
-        &[("limit", limit.to_string()), ("offset", offset.to_string())],
-      )
-      .await?
-      .json()
-      .await?;
+    let response: serde_json::Value = json_of(
+      self
+        .signed_get(
+          &url,
+          "labelexplore",
+          &[("limit", limit.to_string()), ("offset", offset.to_string())],
+        )
+        .await?,
+    )
+    .await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
@@ -182,7 +172,7 @@ impl QobuzClient {
     }
 
     log::debug!("[API] get_label_albums({}, limit={}, offset={})", label_id, limit, offset);
-    let response: Value = self.signed_get(&url, "labelgetalbums", &params).await?.json().await?;
+    let response: Value = json_of(self.signed_get(&url, "labelgetalbums", &params).await?).await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -206,7 +196,7 @@ impl QobuzClient {
 
     log::debug!("[API] get_label_next_releases({})", label_id);
     let response: Value =
-      self.signed_get(&url, "labelgetnextreleases", &params).await?.json().await?;
+      json_of(self.signed_get(&url, "labelgetnextreleases", &params).await?).await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -238,7 +228,7 @@ impl QobuzClient {
 
     log::debug!("[API] get_label_awarded_releases({})", label_id);
     let response: Value =
-      self.signed_get(&url, "labelgetawardedreleases", &params).await?.json().await?;
+      json_of(self.signed_get(&url, "labelgetawardedreleases", &params).await?).await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -251,19 +241,20 @@ impl QobuzClient {
   ) -> Result<LabelListPage<Playlist>> {
     let url = endpoints::build_url(paths::LABEL_GET_PLAYLISTS);
     log::debug!("[API] get_label_playlists({})", label_id);
-    let response: Value = self
-      .signed_get(
-        &url,
-        "labelgetplaylists",
-        &[
-          ("label_id", label_id.to_string()),
-          ("limit", limit.to_string()),
-          ("offset", offset.to_string()),
-        ],
-      )
-      .await?
-      .json()
-      .await?;
+    let response: Value = json_of(
+      self
+        .signed_get(
+          &url,
+          "labelgetplaylists",
+          &[
+            ("label_id", label_id.to_string()),
+            ("limit", limit.to_string()),
+            ("offset", offset.to_string()),
+          ],
+        )
+        .await?,
+    )
+    .await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -276,19 +267,20 @@ impl QobuzClient {
   ) -> Result<LabelListPage<Artist>> {
     let url = endpoints::build_url(paths::LABEL_GET_TOP_ARTISTS);
     log::debug!("[API] get_label_top_artists({})", label_id);
-    let response: Value = self
-      .signed_get(
-        &url,
-        "labelgettopartists",
-        &[
-          ("label_id", label_id.to_string()),
-          ("limit", limit.to_string()),
-          ("offset", offset.to_string()),
-        ],
-      )
-      .await?
-      .json()
-      .await?;
+    let response: Value = json_of(
+      self
+        .signed_get(
+          &url,
+          "labelgettopartists",
+          &[
+            ("label_id", label_id.to_string()),
+            ("limit", limit.to_string()),
+            ("offset", offset.to_string()),
+          ],
+        )
+        .await?,
+    )
+    .await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -301,19 +293,20 @@ impl QobuzClient {
   ) -> Result<LabelStoryResponse> {
     let url = endpoints::build_url(paths::LABEL_STORY);
     log::debug!("[API] get_label_story({})", label_id);
-    let response: Value = self
-      .signed_get(
-        &url,
-        "labelstory",
-        &[
-          ("label_id", label_id.to_string()),
-          ("limit", limit.to_string()),
-          ("offset", offset.to_string()),
-        ],
-      )
-      .await?
-      .json()
-      .await?;
+    let response: Value = json_of(
+      self
+        .signed_get(
+          &url,
+          "labelstory",
+          &[
+            ("label_id", label_id.to_string()),
+            ("limit", limit.to_string()),
+            ("offset", offset.to_string()),
+          ],
+        )
+        .await?,
+    )
+    .await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -327,11 +320,13 @@ impl QobuzClient {
     }
     self.forbidden_guard()?;
     let response = self
-      .http()?
-      .post(endpoints::build_url(paths::LABEL_GET_LIST))
-      .headers(self.authenticated_headers().await?)
-      .json(&serde_json::json!({"labels_id": label_ids}))
-      .send()
+      .read(
+        self
+          .http()?
+          .post(endpoints::build_url(paths::LABEL_GET_LIST))
+          .json(&serde_json::json!({"labels_id": label_ids})),
+        true,
+      )
       .await?;
     self.note_forbidden_status(response.status());
     let response = crate::library_pages::read_response(response).await?;

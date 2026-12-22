@@ -1,5 +1,6 @@
 //! Shared transport and account state. Authentication is supplied by the plugin.
 
+pub(crate) use crate::client_read::{checked, json_of};
 pub(crate) use crate::endpoints::{self, paths};
 pub(crate) use crate::error::{ApiError, Result};
 use crate::forbidden_breaker::ForbiddenBreaker;
@@ -41,6 +42,11 @@ pub struct QobuzClient {
   locale: Arc<RwLock<String>>,
   pub(crate) media_lease: Arc<tokio::sync::Mutex<Option<crate::media::lease::MediaLease>>>,
   forbidden_breaker: Arc<ForbiddenBreaker>,
+  pub(crate) renewal: Arc<std::sync::OnceLock<Arc<dyn crate::client_read::SessionRenewal>>>,
+  pub(crate) verdict: Arc<tokio::sync::Mutex<Option<crate::client_read::Verdict>>>,
+  /// Where the tests answer in the place of the service.
+  #[cfg(test)]
+  pub(crate) origin: Option<String>,
 }
 
 impl QobuzClient {
@@ -57,6 +63,10 @@ impl QobuzClient {
       locale: Arc::new(RwLock::new("en".into())),
       media_lease: Arc::new(tokio::sync::Mutex::new(None)),
       forbidden_breaker: Arc::new(ForbiddenBreaker::new()),
+      renewal: Default::default(),
+      verdict: Default::default(),
+      #[cfg(test)]
+      origin: None,
     })
   }
 
@@ -99,6 +109,17 @@ impl QobuzClient {
       .as_ref()
       .map(|c| c.secret.to_string())
       .ok_or(ApiError::InvalidAppSecret)
+  }
+  pub(crate) fn session_slot(&self) -> &RwLock<Option<UserSession>> {
+    &self.session
+  }
+  #[cfg(test)]
+  pub(crate) fn redirect(&self, request: &mut reqwest::Request) {
+    // Without a fixture, a port nothing listens on: a test never reaches the service.
+    let origin = self.origin.as_deref().unwrap_or("http://127.0.0.1:9");
+    let url = request.url();
+    let query = url.query().map(|query| format!("?{query}")).unwrap_or_default();
+    *request.url_mut() = format!("{origin}{}{query}", url.path()).parse().unwrap();
   }
   pub fn get_http(&self) -> &Client {
     &self.http

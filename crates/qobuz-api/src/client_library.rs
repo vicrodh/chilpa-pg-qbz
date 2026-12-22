@@ -8,11 +8,14 @@ impl QobuzClient {
     let url = endpoints::build_url(paths::FAVORITE_GET_USER_FAVORITES);
 
     let http_response = self
-      .http()?
-      .get(&url)
-      .headers(self.authenticated_headers().await?)
-      .query(&[("type", fav_type), ("limit", &limit.to_string()), ("offset", &offset.to_string())])
-      .send()
+      .read(
+        self.http()?.get(&url).query(&[
+          ("type", fav_type),
+          ("limit", &limit.to_string()),
+          ("offset", &offset.to_string()),
+        ]),
+        true,
+      )
       .await?;
     let status = http_response.status();
     log::debug!("[API] get_favorites({}) status={}", fav_type, status);
@@ -35,7 +38,7 @@ impl QobuzClient {
         status, preview
       )));
     }
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
@@ -60,7 +63,7 @@ impl QobuzClient {
           http_response.status()
         )));
       }
-      let response: Value = http_response.json().await?;
+      let response: Value = json_of(http_response).await?;
       let page = &response["playlists"];
       let items: Vec<Playlist> = qobuz_models::artist_display::from_catalog_value(
         page
@@ -95,18 +98,21 @@ impl QobuzClient {
     let offset_str = offset.to_string();
 
     let http_response = self
-      .http()?
-      .get(&url)
-      .headers(self.api_headers().await?)
-      .query(&[("query", query), ("limit", &limit_str), ("offset", &offset_str)])
-      .send()
+      .read(
+        self.http()?.get(&url).query(&[
+          ("query", query),
+          ("limit", &limit_str),
+          ("offset", &offset_str),
+        ]),
+        false,
+      )
       .await?;
     let status = http_response.status();
     log::debug!("[API] search_playlists status={}", status);
     if status.is_server_error() {
       return Err(ApiError::ServerError(status.as_u16()));
     }
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     let playlists = response
       .get("playlists")
@@ -131,7 +137,7 @@ impl QobuzClient {
 
     let params: Vec<(&str, String)> = params.iter().map(|(k, v)| (*k, v.clone())).collect();
     let response: Playlist =
-      self.signed_get_auth(&url, "playlistcreate", &params).await?.json().await?;
+      checked(self.write(&url, "playlistcreate", &params).await?)?.json().await?;
 
     Ok(response)
   }
@@ -140,9 +146,9 @@ impl QobuzClient {
   pub async fn delete_playlist(&self, playlist_id: u64) -> Result<()> {
     let url = endpoints::build_url(paths::PLAYLIST_DELETE);
 
-    self
-      .signed_get_auth(&url, "playlistdelete", &[("playlist_id", playlist_id.to_string())])
-      .await?;
+    checked(
+      self.write(&url, "playlistdelete", &[("playlist_id", playlist_id.to_string())]).await?,
+    )?;
 
     Ok(())
   }
@@ -152,13 +158,15 @@ impl QobuzClient {
     let url = endpoints::build_url(paths::PLAYLIST_ADD_TRACKS);
     let track_ids_str = track_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
 
-    self
-      .signed_get_auth(
-        &url,
-        "playlistaddTracks",
-        &[("playlist_id", playlist_id.to_string()), ("track_ids", track_ids_str)],
-      )
-      .await?;
+    checked(
+      self
+        .write(
+          &url,
+          "playlistaddTracks",
+          &[("playlist_id", playlist_id.to_string()), ("track_ids", track_ids_str)],
+        )
+        .await?,
+    )?;
 
     Ok(())
   }
@@ -173,13 +181,15 @@ impl QobuzClient {
     let track_ids_str =
       playlist_track_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
 
-    self
-      .signed_get_auth(
-        &url,
-        "playlistdeleteTracks",
-        &[("playlist_id", playlist_id.to_string()), ("playlist_track_ids", track_ids_str)],
-      )
-      .await?;
+    checked(
+      self
+        .write(
+          &url,
+          "playlistdeleteTracks",
+          &[("playlist_id", playlist_id.to_string()), ("playlist_track_ids", track_ids_str)],
+        )
+        .await?,
+    )?;
 
     Ok(())
   }
@@ -199,7 +209,7 @@ impl QobuzClient {
   /// Android route table lists the same path, and that entry is corroboration
   /// without establishing its request argument types.
   ///
-  /// GET + [`Self::signed_get_auth`], exactly like the two neighbours this
+  /// GET + [`Self::write`], exactly like the two neighbours this
   /// call is sequenced with. The capture records a POST, but every playlist
   /// write in this client is a signed GET against api.json/0.2 — including
   /// `addTracks` and `deleteTracks`, whose captures were POSTs too — and the
@@ -226,17 +236,19 @@ impl QobuzClient {
       insert_before
     );
 
-    self
-      .signed_get_auth(
-        &url,
-        "playlistupdateTracksPosition",
-        &[
-          ("playlist_id", playlist_id.to_string()),
-          ("playlist_track_ids", track_ids_str),
-          ("insert_before", insert_before.to_string()),
-        ],
-      )
-      .await?;
+    checked(
+      self
+        .write(
+          &url,
+          "playlistupdateTracksPosition",
+          &[
+            ("playlist_id", playlist_id.to_string()),
+            ("playlist_track_ids", track_ids_str),
+            ("insert_before", insert_before.to_string()),
+          ],
+        )
+        .await?,
+    )?;
 
     Ok(())
   }
@@ -264,7 +276,7 @@ impl QobuzClient {
 
     let params_ref: Vec<(&str, String)> = params.iter().map(|(k, v)| (*k, v.clone())).collect();
     let response: Playlist =
-      self.signed_get_auth(&url, "playlistupdate", &params_ref).await?.json().await?;
+      checked(self.write(&url, "playlistupdate", &params_ref).await?)?.json().await?;
 
     Ok(response)
   }
@@ -273,9 +285,8 @@ impl QobuzClient {
   pub async fn subscribe_playlist(&self, playlist_id: u64) -> Result<()> {
     let url = endpoints::build_url(paths::PLAYLIST_SUBSCRIBE);
 
-    let response = self
-      .signed_get_auth(&url, "playlistsubscribe", &[("playlist_id", playlist_id.to_string())])
-      .await?;
+    let response =
+      self.write(&url, "playlistsubscribe", &[("playlist_id", playlist_id.to_string())]).await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -293,9 +304,8 @@ impl QobuzClient {
   pub async fn unsubscribe_playlist(&self, playlist_id: u64) -> Result<()> {
     let url = endpoints::build_url(paths::PLAYLIST_UNSUBSCRIBE);
 
-    let response = self
-      .signed_get_auth(&url, "playlistunsubscribe", &[("playlist_id", playlist_id.to_string())])
-      .await?;
+    let response =
+      self.write(&url, "playlistunsubscribe", &[("playlist_id", playlist_id.to_string())]).await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -314,9 +324,8 @@ impl QobuzClient {
     let url = endpoints::build_url(paths::FAVORITE_CREATE);
     let type_key = format!("{}_ids", fav_type); // album_ids, track_ids, artist_ids
 
-    let response = self
-      .signed_get_auth(&url, "favoritecreate", &[(type_key.as_str(), item_id.to_string())])
-      .await?;
+    let response =
+      self.write(&url, "favoritecreate", &[(type_key.as_str(), item_id.to_string())]).await?;
 
     if response.status().is_success() {
       Ok(())
@@ -330,9 +339,8 @@ impl QobuzClient {
     let url = endpoints::build_url(paths::FAVORITE_DELETE);
     let type_key = format!("{}_ids", fav_type);
 
-    let response = self
-      .signed_get_auth(&url, "favoritedelete", &[(type_key.as_str(), item_id.to_string())])
-      .await?;
+    let response =
+      self.write(&url, "favoritedelete", &[(type_key.as_str(), item_id.to_string())]).await?;
 
     if response.status().is_success() {
       Ok(())

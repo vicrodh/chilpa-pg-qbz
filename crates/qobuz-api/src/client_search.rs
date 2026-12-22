@@ -23,14 +23,13 @@ impl QobuzClient {
       params.push(("type", st));
     }
 
-    let http_response =
-      self.http()?.get(&url).headers(self.api_headers().await?).query(&params).send().await?;
+    let http_response = self.read(self.http()?.get(&url).query(&params), false).await?;
     let status = http_response.status();
     log::debug!("[API] search_albums status={}", status);
     if status.is_server_error() {
       return Err(ApiError::ServerError(status.as_u16()));
     }
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     let albums = response
       .get("albums")
@@ -59,14 +58,13 @@ impl QobuzClient {
       params.push(("type", st));
     }
 
-    let http_response =
-      self.http()?.get(&url).headers(self.api_headers().await?).query(&params).send().await?;
+    let http_response = self.read(self.http()?.get(&url).query(&params), false).await?;
     let status = http_response.status();
     log::debug!("[API] search_tracks status={}", status);
     if status.is_server_error() {
       return Err(ApiError::ServerError(status.as_u16()));
     }
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     let tracks = response
       .get("tracks")
@@ -95,14 +93,13 @@ impl QobuzClient {
       params.push(("type", st));
     }
 
-    let http_response =
-      self.http()?.get(&url).headers(self.api_headers().await?).query(&params).send().await?;
+    let http_response = self.read(self.http()?.get(&url).query(&params), false).await?;
     let status = http_response.status();
     log::debug!("[API] search_artists status={}", status);
     if status.is_server_error() {
       return Err(ApiError::ServerError(status.as_u16()));
     }
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     let artists = response
       .get("artists")
@@ -119,18 +116,21 @@ impl QobuzClient {
     let offset_str = offset.to_string();
 
     let http_response = self
-      .http()?
-      .get(&url)
-      .headers(self.api_headers().await?)
-      .query(&[("query", query), ("limit", &limit_str), ("offset", &offset_str)])
-      .send()
+      .read(
+        self.http()?.get(&url).query(&[
+          ("query", query),
+          ("limit", &limit_str),
+          ("offset", &offset_str),
+        ]),
+        false,
+      )
       .await?;
     let status = http_response.status();
     log::debug!("[API] catalog_search status={}", status);
     if status.is_server_error() {
       return Err(ApiError::ServerError(status.as_u16()));
     }
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
 
@@ -154,7 +154,7 @@ impl QobuzClient {
       )
       .await?;
     log::debug!("[API] get_similar_artists({}) status={}", artist_id, http_response.status());
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     let artists = response
       .get("artists")
@@ -187,7 +187,7 @@ impl QobuzClient {
       )
       .await?;
     log::debug!("[API] get_artist_tracks({}) status={}", artist_id, http_response.status());
-    let response: Value = http_response.json().await?;
+    let response: Value = json_of(http_response).await?;
 
     let tracks = response
       .get("tracks")

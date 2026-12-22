@@ -57,12 +57,7 @@ fn route(store: &str, page: EditorialPage<'_>) -> Result<(String, Vec<(&'static 
 impl QobuzClient {
   /// The editorial store is supplied by the account, not inferred from locale.
   pub async fn editorial_store(&self) -> Result<String> {
-    let response = self
-      .http()?
-      .get(endpoints::build_url(paths::USER_GET))
-      .headers(self.authenticated_headers().await?)
-      .send()
-      .await?;
+    let response = self.read(self.http()?.get(endpoints::build_url(paths::USER_GET)), true).await?;
     let profile = crate::library_pages::read_response(response).await?;
     let store = profile
       .pointer("/user/store")

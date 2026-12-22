@@ -16,15 +16,16 @@ impl QobuzClient {
     }
 
     log::debug!("[API] get_artist_page({}) sort={:?}", artist_id, sort);
-    let response: serde_json::Value = self
-      .signed_get(
-        &url,
-        "artistpage",
-        &query.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(),
-      )
-      .await?
-      .json()
-      .await?;
+    let response: serde_json::Value = json_of(
+      self
+        .signed_get(
+          &url,
+          "artistpage",
+          &query.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(),
+        )
+        .await?,
+    )
+    .await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
@@ -56,15 +57,16 @@ impl QobuzClient {
       limit,
       offset
     );
-    let response: serde_json::Value = self
-      .signed_get(
-        &url,
-        "artistgetReleasesGrid",
-        &query.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(),
-      )
-      .await?
-      .json()
-      .await?;
+    let response: serde_json::Value = json_of(
+      self
+        .signed_get(
+          &url,
+          "artistgetReleasesGrid",
+          &query.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(),
+        )
+        .await?,
+    )
+    .await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
@@ -85,15 +87,16 @@ impl QobuzClient {
     ];
 
     log::debug!("[API] get_artist_story({}) offset={} limit={}", artist_id, offset, limit);
-    let response: serde_json::Value = self
-      .signed_get(
-        &url,
-        "artiststory",
-        &query.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(),
-      )
-      .await?
-      .json()
-      .await?;
+    let response: serde_json::Value = json_of(
+      self
+        .signed_get(
+          &url,
+          "artiststory",
+          &query.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(),
+        )
+        .await?,
+    )
+    .await?;
 
     Ok(qobuz_models::artist_display::from_catalog_value(response)?)
   }
