@@ -216,9 +216,13 @@ class Companion:
         if self.session and not refresh and time.monotonic() - self.session_at < 300:
             return self.session
         await self.start_browser()
-        self.session = await self.browser.account(probe=probe)
+        self.session = await self.browser.account(probe=probe, may_reload=self.player_free)
         self.session_at = time.monotonic()
         return self.session
+
+    def player_free(self):
+        """No preparation holds the player's page."""
+        return all(job.finished.is_set() for job in self.jobs.values())
 
     def authorized(self, request):
         return hmac.compare_digest(

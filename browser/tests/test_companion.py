@@ -1173,6 +1173,25 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.navigations, 0)
 
 
+    async def test_the_account_check_does_not_reload_a_page_a_preparation_holds(self):
+        for preparing, navigations in ((True, 0), (False, 1)):
+            with self.subTest(preparing=preparing):
+                browser, page = self.window(loaded=False, probe=(401, 200), reloaded=(True, True))
+                browser.headless = True
+                self.companion.browser = browser
+                job = SimpleNamespace(finished=asyncio.Event())
+                if not preparing:
+                    job.finished.set()
+                self.companion.jobs = {("42", 27): job}
+                with patch("driver.asyncio", QuickPolls()):
+                    if preparing:
+                        with self.assertRaises(BrowserSessionExpired):
+                            await self.companion.account(refresh=True)
+                    else:
+                        self.assertEqual(await self.companion.account(refresh=True), {"id": 7})
+                self.assertEqual(page.navigations, navigations)
+                self.companion.jobs = {}
+
 
 if __name__ == "__main__":
     unittest.main()

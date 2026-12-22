@@ -245,10 +245,12 @@ class Browser:
         # A preparation retries this and asks Qobuz after its last attempt.
         raise RuntimeError("Firefox player did not become ready")
 
-    async def account(self, *, probe=True):
+    async def account(self, *, probe=True, may_reload=lambda: True):
         """The signed-in account. `probe=False` where no session is the
         ordinary state, as while the user signs in: a failure then asks
-        nothing of Qobuz and reloads nothing, as before the probe existed."""
+        nothing of Qobuz and reloads nothing, as before the probe existed.
+        `may_reload` says, right before a reload, whether nothing else holds
+        the page."""
         for _ in range(60):
             if await self.evaluate("!!window.__relay?.ready()"):
                 break
@@ -256,7 +258,7 @@ class Browser:
         else:
             if not probe:
                 raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
-            await self.unready_account()
+            await self.unready_account(may_reload)
         try:
             return json.loads(
                 await self.evaluate(
@@ -268,7 +270,7 @@ class Browser:
                 raise
             await self.blame(error)
 
-    async def unready_account(self):
+    async def unready_account(self, may_reload):
         """account() found no ready player. Without a window, a page that did
         not load while Qobuz serves the player now is loaded once more and
         judged again; the sign-in window is never reloaded. A player still not
@@ -279,6 +281,12 @@ class Browser:
             # One reload per answer of Qobuz: the failures that share an answer
             # share its reload.
             if not await self.outage() and 200 <= answers[1] < 400 and self.reloaded != asked:
+                # The probe took time: read the page again, which a preparation
+                # may have loaded meanwhile, and leave a page one holds alone.
+                if await self.evaluate("!!window.__relay?.ready()"):
+                    return
+                if await self.evaluate("!!window.__zbq?.ready()") or not may_reload():
+                    await self.blame(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
                 self.reloaded = asked
                 await self.command(
                     "browsingContext.navigate",

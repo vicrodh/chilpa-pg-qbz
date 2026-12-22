@@ -612,6 +612,32 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                     await browser.account()
         self.assertEqual((page.probes, page.navigations), (2, 2))
 
+    async def test_a_page_that_recovered_while_qobuz_was_asked_is_not_reloaded(self):
+        # A preparation may load the shared page while the probe runs; the
+        # page is read again before any reload.
+        for recovered, outcome in (((True, True), {"id": 7}), ((False, True), BrowserSessionExpired)):
+            with self.subTest(recovered=recovered):
+                browser, page = self.browser(headless=True, ready=False, loaded=False, reloaded=(True, True))
+                async def answer():
+                    page.ready, page.loaded = recovered
+                    return json.dumps([401, 200])
+                page.probe = answer
+                with patch("driver.asyncio.sleep", new=AsyncMock()):
+                    if outcome is BrowserSessionExpired:
+                        with self.assertRaises(BrowserSessionExpired):
+                            await browser.account()
+                    else:
+                        self.assertEqual(await browser.account(), outcome)
+                self.assertEqual(page.probes, 1)
+                self.assertEqual(page.navigations, 0)
+
+    async def test_a_page_a_preparation_holds_is_not_reloaded(self):
+        browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200), reloaded=(True, True))
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaises(BrowserSessionExpired):
+                await browser.account(may_reload=lambda: False)
+        self.assertEqual(page.navigations, 0)
+
     async def test_without_a_window_a_page_that_did_not_load_is_loaded_once_more(self):
         # The page left by an earlier failure, while Qobuz serves the player now.
         browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200), reloaded=(True, True))
