@@ -65,7 +65,49 @@ impl Runtime {
     }
   }
 
+  #[cfg(test)]
+  pub(crate) fn session(&self) -> &Arc<SessionContext> {
+    &self.session
+  }
+  #[cfg(test)]
+  pub(crate) fn catalog(&self) -> &CatalogService {
+    &self.catalog
+  }
+
+  /// How long a call may wait for the account of a browser still starting,
+  /// inside what Chilpa gives it: 60 to 90 s a page, 20 s a track to play and
+  /// 30 s most others, whose own requests come after the wait.
+  fn patience(method: &str) -> Option<Duration> {
+    Some(Duration::from_secs(match method {
+      "page.get" => 40,
+      "track.resolve" => 17,
+      "track.lyrics" => 8,
+      "home" | "library.list" | "album.get" | "artist.get" | "playlist.get" | "search"
+      | "track.get" | "favorites.set" | "page.action" => 18,
+      _ => return None,
+    }))
+  }
+
+  /// Firefox turned out to have another account. Once the calls under way end,
+  /// what was read for the previous one goes, and the new one may sign in.
+  async fn settle_account(&self) {
+    if self.session.access.account_changed() {
+      let _epoch = self.account_epoch.write().await;
+      self.catalog.invalidate_catalog();
+      self.catalog.library.reset();
+      self.session.access.account_cleared();
+    }
+  }
+
   pub async fn call(self: &Arc<Self>, method: &str, request: Value) -> RpcResult {
+    self.settle_account().await;
+    let started = std::time::Instant::now();
+    if let Some(budget) = Self::patience(method) {
+      if let Err(mut fault) = self.session.await_account(budget).await {
+        fault.localize(self.session.language().as_deref() == Some("es"));
+        return Err(fault);
+      }
+    }
     let mut outcome = match method {
       "auth.status" | "auth.login" | "auth.logout" | "settings.open" | "settings.submit" => {
         let _epoch = self.account_epoch.write().await;
@@ -73,7 +115,7 @@ impl Runtime {
       }
       _ => {
         let _epoch = self.account_epoch.read().await;
-        self.read_request(method, request).await
+        self.read_request(method, request, started.elapsed()).await
       }
     };
     if let Err(ref mut fault) = outcome {
@@ -120,7 +162,13 @@ impl Runtime {
     }
   }
 
-  async fn read_request(self: &Arc<Self>, method: &str, request: Value) -> RpcResult {
+  /// `spent` is what the call already waited for the account.
+  async fn read_request(
+    self: &Arc<Self>,
+    method: &str,
+    request: Value,
+    spent: Duration,
+  ) -> RpcResult {
     if matches!(method, "page.get" | "search" | "album.get" | "artist.get" | "playlist.get") {
       let session = self.session.clone();
       tokio::spawn(async move {
@@ -170,7 +218,8 @@ impl Runtime {
       "playlist.get" => catalog.load_playlist(request).await,
       "search" => catalog.search_catalog(request).await,
       "track.resolve" => {
-        catalog.resolve_track(request, self.purpose_negotiated.load(Ordering::Relaxed)).await
+        let marked = self.purpose_negotiated.load(Ordering::Relaxed);
+        catalog.resolve_track(request, marked, spent).await
       }
       "track.get" => {
         let identifier = catalog::parse_reference(&request, "track")?
@@ -304,7 +353,10 @@ mod tests {
       assert!(reply["capabilities"].get("article_pages").is_none());
       assert!(reply["capabilities"].get("web_pages").is_none());
       assert!(reply["capabilities"].get("web_origins").is_none());
-      assert!(runtime.read_request("page.get", json!({"ref":"magazine:home"})).await.is_err());
+      assert!(runtime
+        .read_request("page.get", json!({"ref":"magazine:home"}), Duration::ZERO)
+        .await
+        .is_err());
     }
     let reply = runtime
       .greet(json!({"locale":"es-MX","features":{

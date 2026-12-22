@@ -29,13 +29,35 @@ impl AccessController {
     path: &str,
     body: Value,
   ) -> Result<Value, AccessError> {
-    let seconds = if path == "resolve" { 19 } else { 10 };
-    let (status, value) = if connection.relay {
-      self.relayed(path, body, seconds).await?
+    self.request_within(connection, path, body, 10).await
+  }
+
+  pub(super) async fn request_within(
+    &self,
+    connection: &BrowserConnection,
+    path: &str,
+    body: Value,
+    seconds: u64,
+  ) -> Result<Value, AccessError> {
+    let waits = body.get("wait").is_some();
+    let asked = Instant::now();
+    let answer = if connection.relay {
+      self.relayed(path, body, seconds).await
     } else {
-      self.direct(connection, path, body, seconds).await?
+      self.direct(connection, path, body, seconds).await
+    };
+    let (status, value) = match answer {
+      // A helper busy past the call's own time, not one that is gone: that one
+      // refuses at once.
+      Err(_) if waits && asked.elapsed() >= Duration::from_secs(seconds) => {
+        return Err(AccessError::Starting)
+      }
+      answer => answer?,
     };
     if !(200..300).contains(&status) {
+      if value["code"] == "starting" {
+        return Err(AccessError::Starting);
+      }
       if value["code"] == "session_expired" {
         return Err("The Firefox session expired. Sign in again in the Qobuz settings.".into());
       }

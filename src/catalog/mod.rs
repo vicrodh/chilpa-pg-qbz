@@ -258,7 +258,14 @@ impl CatalogService {
   /// `marked`: the host tells a resolve asked to play now ("play") from one
   /// read ahead ("preload"). Without it every resolve says "play", which then
   /// means nothing, and none is passed on.
-  pub(crate) async fn resolve_track(&self, request: Value, marked: bool) -> RpcResult {
+  /// `spent`: what the call waited for a cold start, out of the 20 s Chilpa
+  /// gives it.
+  pub(crate) async fn resolve_track(
+    &self,
+    request: Value,
+    marked: bool,
+    spent: Duration,
+  ) -> RpcResult {
     let id: u64 =
       parse_reference(&request, "track")?.parse().map_err(|_| RpcFault::invalid("track"))?;
     let rate = request.pointer("/output/max_rate").and_then(Value::as_u64).unwrap_or(192_000);
@@ -276,12 +283,17 @@ impl CatalogService {
       .as_str()
       .filter(|purpose| marked && matches!(*purpose, "play" | "preload"));
     let normalization = metadata.as_ref().and_then(|value| value.get("normalization")).cloned();
+    let wait = crate::access::CALL_WAIT.saturating_sub(spent).max(Duration::from_millis(500));
     let (resolved, track) = tokio::join!(
-      self.session.access.resolve(id, quality.id() as u32, metadata, purpose),
+      self.session.access.resolve(id, quality.id() as u32, metadata, purpose, wait),
       async {
         match normalization {
           Some(value) => Ok(json!({"normalization":value})),
-          None => self.lookup_track(id).await,
+          // The track plays without it: a session being renewed for it must
+          // not take the answer past Chilpa's deadline.
+          None => tokio::time::timeout(wait, self.lookup_track(id))
+            .await
+            .unwrap_or_else(|_| Err(RpcFault::new(-32000, "The track lookup took too long"))),
         }
       }
     );

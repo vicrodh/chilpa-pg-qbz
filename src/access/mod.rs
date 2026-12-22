@@ -5,18 +5,26 @@ use qobuz_models::UserSession;
 use serde_json::{json, Value};
 use std::{
   path::Path,
-  sync::OnceLock,
+  sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+  },
   time::{Duration, Instant},
 };
 mod host;
+mod renewal;
 mod transport;
 mod view;
 pub use host::Host;
+pub(crate) use renewal::{Renewal, CALL_WAIT};
 use tokio::sync::Mutex;
 use transport::BrowserConnection;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccessError {
+  /// Firefox or its page has not finished loading: nothing is known about the
+  /// session, and the same question may be answered moments later.
+  Starting,
   QobuzOutage(u16),
   Message(String),
 }
@@ -24,6 +32,7 @@ pub enum AccessError {
 impl AccessError {
   pub fn into_fault(self, default_code: i64, spanish: bool) -> RpcFault {
     match self {
+      Self::Starting => RpcFault::busy(self.to_notice(spanish), Some(3)),
       Self::QobuzOutage(status) => RpcFault::service_outage(status, spanish),
       Self::Message(message) => RpcFault::new(default_code, message),
     }
@@ -31,6 +40,10 @@ impl AccessError {
 
   pub fn to_notice(&self, spanish: bool) -> String {
     match self {
+      Self::Starting if spanish => {
+        "Firefox todav\u{ed}a se est\u{e1} iniciando. Vuelve a intentarlo en un momento.".into()
+      }
+      Self::Starting => "Firefox is still starting. Try again in a moment.".into(),
       Self::QobuzOutage(status) => qobuz_outage_message(*status, spanish),
       Self::Message(message) => message.clone(),
     }
@@ -63,6 +76,28 @@ pub struct AccessController {
   network: reqwest::Client,
   managed: OnceLock<Value>,
   activation: Mutex<()>,
+  /// What the last wait for the account found, for those who waited with it.
+  waited: Mutex<Option<(Instant, Result<(), AccessError>)>>,
+  /// The account whose data the caches may hold.
+  account: std::sync::Mutex<Option<u64>>,
+  /// Firefox answered with another account: nothing signs in until the caches
+  /// of the previous one are gone ([`Self::account_cleared`]).
+  changed: AtomicBool,
+}
+
+/// The settings form and the startup load wait this long for the account: the
+/// host gives the form 15 s, and what they ask runs under the account's lock.
+const FORM_WAIT: Duration = Duration::from_secs(8);
+/// "Retry connection" asks, and then the form it answers with asks again.
+const VERIFY_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the helper has, or may have again, an account to give.
+fn answers(setup: &Value) -> bool {
+  matches!(setup["phase"].as_str(), Some("verify" | "ready")) || lapsed(setup)
+}
+/// At sign-in only because the session looked expired; the user chose nothing.
+fn lapsed(setup: &Value) -> bool {
+  setup["phase"] == "login" && setup["recoverable"] == true
 }
 impl AccessController {
   pub fn new(_directory: &Path) -> Self {
@@ -70,6 +105,9 @@ impl AccessController {
       host: Host::default(),
       managed: OnceLock::new(),
       activation: Mutex::new(()),
+      waited: Mutex::new(None),
+      account: Default::default(),
+      changed: AtomicBool::new(false),
       state: Mutex::new(State::default()),
       network: reqwest::Client::builder()
         .no_proxy()
@@ -83,15 +121,25 @@ impl AccessController {
   pub fn configure(&self, value: Value) {
     let _ = self.managed.set(value);
   }
-  async fn accept(&self, api: &QobuzClient, connection: &BrowserConnection) -> Result<(), AccessError> {
-    let value = self.request(connection, "session", json!({})).await?;
-    let session: UserSession =
-      serde_json::from_value(value["session"].clone()).map_err(|_| "Invalid Firefox account")?;
-    let app = value["app_id"].as_str().ok_or("Missing browser app ID")?;
+  /// Signs in with the account Firefox has.
+  async fn accept(
+    &self,
+    api: &QobuzClient,
+    connection: &BrowserConnection,
+    wait: Duration,
+  ) -> Result<(), AccessError> {
+    let (app, session) = self.browser_account(connection, wait, false).await?;
+    if let Some(current) = api.session().await {
+      return self.take_over(api, &current.user_auth_token, session).await;
+    }
+    self.admit(session.user_id)?;
+    let user = session.user_id;
     api
-      .configure_browser(app.into(), session)
+      .configure_browser(app, session)
       .await
-      .map_err(|_| AccessError::from("Firefox account validation failed"))
+      .map_err(|_| AccessError::from("Firefox account validation failed"))?;
+    *self.account.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(user);
+    Ok(())
   }
   async fn complete_session(
     &self,
@@ -100,8 +148,8 @@ impl AccessController {
     setup: &Value,
   ) -> Result<(), AccessError> {
     let _activation = self.activation.lock().await;
-    if !api.is_logged_in().await {
-      self.accept(api, connection).await?;
+    if !api.is_logged_in().await || lapsed(setup) {
+      self.accept(api, connection, FORM_WAIT).await?;
     }
     if setup["phase"] == "verify" {
       if let Err(error) = self.request(connection, "setup", json!({"action":"verified"})).await {
@@ -130,9 +178,10 @@ impl AccessController {
   pub async fn load(&self, api: &QobuzClient) -> Result<(), AccessError> {
     if let Some(connection) = self.connection().await? {
       let setup = self.request(&connection, "setup", json!({})).await?;
-      if matches!(setup["phase"].as_str(), Some("verify" | "ready")) {
-        if let Err(error) = self.complete_session(api, &connection, &setup).await {
-          self.state.lock().await.notice = Some(error);
+      if answers(&setup) {
+        match self.complete_session(api, &connection, &setup).await {
+          Ok(()) | Err(AccessError::Starting) => {}
+          Err(error) => self.state.lock().await.notice = Some(error),
         }
       }
     }
@@ -147,7 +196,7 @@ impl AccessController {
       .clone()
       .ok_or("Open the Qobuz plugin settings and sign in with Firefox")?;
     let setup = self.request(&connection, "setup", json!({})).await?;
-    if !matches!(setup["phase"].as_str(), Some("verify" | "ready")) {
+    if !answers(&setup) {
       return Err("Sign in with Firefox in the Qobuz plugin settings.".into());
     }
     self.complete_session(api, &connection, &setup).await
@@ -172,6 +221,7 @@ impl AccessController {
     quality: u32,
     metadata: Option<Value>,
     purpose: Option<&str>,
+    wait: Duration,
   ) -> Result<Value, AccessError> {
     let connection = self
       .state
@@ -181,10 +231,11 @@ impl AccessController {
       .clone()
       .ok_or("Open the Qobuz plugin settings and sign in with Firefox")?;
     self
-      .request(
+      .request_waiting(
         &connection,
         "resolve",
         json!({"track":track.to_string(),"quality":quality,"metadata":metadata,"purpose":purpose}),
+        wait,
       )
       .await
   }
@@ -203,6 +254,7 @@ impl AccessController {
   }
   pub async fn sign_out(&self, api: &QobuzClient) -> Result<(), AccessError> {
     api.logout().await;
+    self.account_cleared();
     let connection = self.state.lock().await.connection.clone();
     if let Some(connection) = connection {
       self.request(&connection, "setup", json!({"action":"disconnect"})).await?;
@@ -228,16 +280,18 @@ impl AccessController {
     let action = payload["action"].as_str().unwrap_or("");
     match action {
       "verify" => {
-        self.accept(api, &connection).await?;
+        self.accept(api, &connection, VERIFY_WAIT).await?;
         self.request(&connection, "setup", json!({"action":"verified"})).await?;
       }
       "sign_out" => {
         self.request(&connection, "setup", json!({"action":"disconnect"})).await?;
         api.logout().await;
+        self.account_cleared();
       }
       "select" | "login" | "cancel" | "detect" | "change" => {
         if action != "cancel" {
           api.logout().await;
+          self.account_cleared();
         }
         self
           .request(
@@ -255,5 +309,7 @@ impl AccessController {
     Ok(())
   }
 }
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod tests;

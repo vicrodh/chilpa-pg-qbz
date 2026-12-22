@@ -1,9 +1,13 @@
 use super::RpcFault;
-use crate::{access::AccessController, history::PlaybackJournal};
+use crate::{
+  access::{AccessController, Renewal},
+  history::PlaybackJournal,
+};
 use qobuz_api::QobuzClient;
 use std::{
   path::PathBuf,
-  sync::{atomic::AtomicBool, Mutex},
+  sync::{atomic::AtomicBool, Arc, Mutex},
+  time::Duration,
 };
 use tokio::sync::OnceCell;
 
@@ -12,7 +16,7 @@ pub(crate) struct SessionContext {
   pub cache: PathBuf,
   pub network: AtomicBool,
   pub api: QobuzClient,
-  pub access: AccessController,
+  pub access: Arc<AccessController>,
   pub journal: PlaybackJournal,
   loaded: OnceCell<()>,
   locale: Mutex<String>,
@@ -20,9 +24,12 @@ pub(crate) struct SessionContext {
 
 impl SessionContext {
   pub fn new(directory: PathBuf, cache: PathBuf) -> Self {
+    let api = QobuzClient::new().expect("catalog transport");
+    let access = Arc::new(AccessController::new(&directory));
+    api.renew_with(Arc::new(Renewal(access.clone())));
     Self {
-      api: QobuzClient::new().expect("catalog transport"),
-      access: AccessController::new(&directory),
+      api,
+      access,
       journal: PlaybackJournal::new(&directory),
       directory,
       cache,
@@ -49,6 +56,20 @@ impl SessionContext {
       })
       .await
       .copied()
+  }
+
+  /// Waits for the account before a call takes the account lock, up to
+  /// `budget`. The call itself signs in, or says why it cannot.
+  pub async fn await_account(&self, budget: Duration) -> Result<(), RpcFault> {
+    if !self.network.load(std::sync::atomic::Ordering::Relaxed) || self.api.is_logged_in().await {
+      return Ok(());
+    }
+    let spanish = self.language().as_deref() == Some("es");
+    self
+      .access
+      .await_account(&self.api, budget)
+      .await
+      .map_err(|error| error.into_fault(-32001, spanish))
   }
 
   pub async fn require_identity(&self) -> Result<(), RpcFault> {

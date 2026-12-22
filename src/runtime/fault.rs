@@ -77,6 +77,7 @@ impl From<ApiError> for RpcFault {
       ApiError::ServerError(status) if is_qobuz_outage_status(status) => {
         Self::service_outage(status, false)
       }
+      ApiError::SessionPending => Self::busy(message, Some(3)),
       ApiError::OfflineMode => Self { code: -32000, message, data: Some(json!({"terminal":true})) },
       _ => Self::new(-32000, message),
     }

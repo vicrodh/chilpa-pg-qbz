@@ -21,10 +21,14 @@ impl AccessController {
         (None, json!({"phase":"unavailable","unreachable":true,"problem":error.to_notice(spanish)}))
       }
     };
-    if matches!(setup["phase"].as_str(), Some("verify" | "ready")) {
+    let mut starting = false;
+    if answers(&setup) {
       if let Some(connection) = &connection {
         match self.complete_session(api, connection, &setup).await {
           Ok(()) => setup["phase"] = json!("ready"),
+          // The sign-in it shows already says what an expired session needs.
+          Err(_) if lapsed(&setup) => {}
+          Err(AccessError::Starting) => starting = true,
           Err(error) => self.state.lock().await.notice = Some(error),
         }
       }
@@ -104,10 +108,17 @@ impl AccessController {
       "verify" | "ready" if !connected => {
         actions.push(action("verify", "Retry connection", "Reintentar conexión", json!([])));
         actions.push(action("login", "Sign in again", "Volver a iniciar sesión", json!([])));
-        text(
-          "Firefox confirmed the session, but Qobuz could not validate the account. Retry the connection.",
-          "Firefox confirmó la sesión, pero no se pudo validar la cuenta de Qobuz. Reintenta la conexión.",
-        )
+        if starting {
+          text(
+            "Firefox is still starting. Retry the connection in a moment; there is no need to sign in again.",
+            "Firefox todav\u{ed}a se est\u{e1} iniciando. Reintenta la conexi\u{f3}n en un momento; no hace falta volver a iniciar sesi\u{f3}n.",
+          )
+        } else {
+          text(
+            "Firefox confirmed the session, but Qobuz could not validate the account. Retry the connection.",
+            "Firefox confirm\u{f3} la sesi\u{f3}n, pero no se pudo validar la cuenta de Qobuz. Reintenta la conexi\u{f3}n.",
+          )
+        }
       }
       "ready" | "verify" => {
         actions.push(json!({"key":"sign_out","label":text("Disconnect","Desconectar"),"fields":[],"destructive":"account"}));

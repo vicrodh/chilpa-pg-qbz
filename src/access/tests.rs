@@ -100,7 +100,7 @@ async fn a_resolve_tells_the_browser_its_purpose_only_when_it_has_one() {
   access.load(&api).await.unwrap();
   access.refresh(&api).await.unwrap();
   for purpose in [Some("play"), Some("preload"), None] {
-    let _ = access.resolve(7, 27, None, purpose).await;
+    let _ = access.resolve(7, 27, None, purpose, Duration::from_secs(17)).await;
   }
   let resolves: Vec<Value> = fixture
     .heard
@@ -328,7 +328,7 @@ async fn resolve_preserves_qobuz_outage_status_code_from_companion() {
   access.configure(endpoint);
   let api = QobuzClient::new().unwrap();
   let _ = access.load(&api).await;
-  let error = access.resolve(42, 27, None, Some("play")).await.unwrap_err();
+  let error = access.resolve(42, 27, None, Some("play"), Duration::from_secs(17)).await.unwrap_err();
   assert_eq!(error, AccessError::QobuzOutage(504));
   let fault = error.into_fault(-32000, false);
   assert!(fault.message.contains("HTTP 504"));
