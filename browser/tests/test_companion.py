@@ -1530,6 +1530,21 @@ class ColdStartTests(unittest.IsolatedAsyncioTestCase):
         events = [event for event in self.noted() if event["event"] == "session_unconfirmed"]
         self.assertEqual(events, [{"event": "session_unconfirmed", "type": "BrowserPageOperationError", "status": 429}])
 
+    async def test_a_renewal_that_finds_the_page_unready_or_qobuz_down_keeps_their_answer(self):
+        # Neither is a check that failed in passing: each has its own answer.
+        for page, code in ((dict(loaded=False, probe=(401, 200)), (503, "starting")),
+                           (dict(loaded=False, probe=(503, 503)), (502, "qobuz_outage")),
+                           (dict(loaded=True, probe=(503, 503)), (502, "qobuz_outage"))):
+            for refused in (False, True):
+                with self.subTest(page=page, refused=refused):
+                    self.player(ready=False, **page)
+                    self.companion.refused = refused
+                    status, answer = await self.post("/session", refresh=not refused)
+                    self.assertEqual((status, answer["code"]), code)
+                    self.assertEqual(self.companion.setup.phase, "ready")
+                    self.assertNotIn("session_unconfirmed", [event["event"] for event in self.noted()])
+        self.companion.refused = False
+
     def noted(self):
         lines = (self.companion.directory / "playback.log").read_text().splitlines()
         return [json.loads(line.split(" ", 1)[1]) for line in lines]

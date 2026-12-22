@@ -509,6 +509,8 @@ class SlowPage(Page):
         super().__init__(browser, **{"ready": False, "loaded": False, **page})
         self.loads, self.boots, self.later = loads, boots, later
         self.now = self.navigated = 1000.0
+        # When the page was loaded, and when Qobuz was asked.
+        self.loaded_at, self.asked_at = [], []
 
     def __getattr__(self, name):
         # Stands in for the driver's asyncio and time.
@@ -533,6 +535,7 @@ class SlowPage(Page):
     async def command(self, method, params):
         if method == "browsingContext.navigate":
             self.navigations += 1
+            self.loaded_at.append(self.now)
             if self.navigations > 1 and self.later:
                 self.loads, self.boots = self.later
             self.navigated = self.now
@@ -544,12 +547,14 @@ class SlowPage(Page):
 
     async def evaluate(self, expression, **options):
         self.ready = self.loaded = self.age() >= self.boots * 1000
+        if expression == driver.PROBE:
+            self.asked_at.append(self.now)
         return await super().evaluate(expression, **options)
 
 
 class SlowLoadTests(unittest.IsolatedAsyncioTestCase):
     """A slow page is let finish; only one that finished or stopped without
-    its player is loaded again, a few times at most."""
+    its player is loaded again, ever further apart."""
 
     async def cold(self, **page):
         """Firefox just started, with its first load under way."""
@@ -624,18 +629,92 @@ class SlowLoadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.ask(browser, page, 100))
         self.assertEqual(page.navigations, 1)
 
-    async def test_reloads_are_few_in_one_cold_start(self):
-        for loads in (None, 3):
+    async def test_a_cause_that_ends_after_any_number_of_reloads_is_recovered_from(self):
+        # The worst moment: right after a load that still met the cause.
+        for loads in (3, None):
+            for reloads in (3, 4, 10):
+                with self.subTest(loads=loads, reloads=reloads):
+                    browser, page = await self.cold(loads=loads, boots=10**6)
+                    while page.navigations < 1 + reloads:
+                        self.assertIsNone(await self.ask(browser, page, 0.1))
+                        self.assertLess(page.now, 5000)
+                    ended = page.loaded_at[-1]
+                    page.later = (3, 1)
+                    self.assertIsNotNone(await self.ask(browser, page, 300))
+                    self.assertLessEqual(page.now - ended, 140 if loads is None else 115)
+                    self.assertEqual(page.navigations, 2 + reloads)
+
+    async def test_a_page_that_never_works_is_loaded_ever_further_apart(self):
+        for loads, navigations, probes in ((3, 22, 21), (None, 15, 17)):
             with self.subTest(loads=loads):
                 browser, page = await self.cold(loads=loads, boots=10**6)
-                self.assertIsNone(await self.ask(browser, page, 900))
-                self.assertEqual(page.navigations, 1 + 3)
-                # A player that answers again starts a new count.
-                page.loads, page.boots = 0, 0
-                self.assertIsNotNone(await self.ask(browser, page, 60))
-                page.loads, page.boots = None, 0
-                self.assertIsNone(await self.ask(browser, page, 200))
-                self.assertGreater(page.navigations, 4)
+                self.assertIsNone(await self.ask(browser, page, 1800))
+                gaps = [round(b - a) for a, b in zip(page.loaded_at, page.loaded_at[1:])]
+                asked = [round(b - a) for a, b in zip(page.asked_at, page.asked_at[1:])]
+                self.assertEqual((page.navigations, page.probes), (navigations, probes), (gaps, asked))
+                self.assertEqual(set(self.faults), {BrowserNotReady})
+                if loads:
+                    # The first three as close as ever, then further and steady.
+                    self.assertLess(max(gaps[:3]), 45)
+                    self.assertGreaterEqual(gaps[3], 60)
+                    self.assertGreaterEqual(min(gaps[4:]), 90)
+                    self.assertLess(max(gaps), 110)
+                # Qobuz is asked no more often than the page is loaded.
+                self.assertGreaterEqual(min(asked[4:]), 90)
+
+    async def test_qobuz_down_for_long_is_asked_about_no_faster_than_the_reloads(self):
+        browser, page = await self.cold(loads=3, boots=10**6)
+        self.assertIsNone(await self.ask(browser, page, 600))
+        page.probe, page.later, loads, asked = (503, 503), (3, 1), page.navigations, page.probes
+        self.assertIsNone(await self.ask(browser, page, 900))
+        self.assertEqual(page.navigations, loads)
+        self.assertLessEqual(page.probes - asked, 900 / 90 + 1)
+        self.assertIn(BrowserQobuzOutage, self.faults)
+        page.probe = (401, 200)
+        self.assertLess(await self.ask(browser, page, 300), 120)
+
+    async def test_an_answer_of_qobuz_kept_from_before_does_not_bring_a_reload_forward(self):
+        # Asked while a load was slow, used after it finished without a player.
+        browser, page = await self.cold(loads=3, boots=10**6)
+        while page.navigations < 6:
+            await self.ask(browser, page, 0.1)
+            self.assertLess(page.now, 5000)
+        page.loads = 85
+        self.assertIsNone(await self.ask(browser, page, 600))
+        gaps = [b - a for a, b in zip(page.loaded_at, page.loaded_at[1:])]
+        self.assertGreaterEqual(min(gaps[4:]), 90, gaps)
+
+    async def test_an_account_that_answers_starts_the_count_anew(self):
+        browser, page = await self.cold(loads=3, boots=10**6)
+        self.assertIsNone(await self.ask(browser, page, 900))
+        page.loads, page.boots = 0, 0
+        self.assertIsNotNone(await self.ask(browser, page, 60))
+        page.boots, count = 10**6, len(page.loaded_at)
+        self.assertIsNone(await self.ask(browser, page, 150))
+        self.assertGreaterEqual(len(page.loaded_at) - count, 3)
+
+    async def test_a_load_after_a_stuck_one_gets_its_own_time_and_question(self):
+        browser, page = await self.cold(loads=None, later=(80, 5))
+        self.assertIsNotNone(await self.ask(browser, page, 400))
+        self.assertEqual(page.navigations, 2)
+        self.assertEqual(len([at for at in page.asked_at if at > page.loaded_at[1]]), 1)
+
+    async def test_a_preparation_does_not_wait_for_a_page_that_finished_without_its_player(self):
+        browser, page = await self.cold(loads=3, boots=10**6)
+        started = page.now
+        with self.assertRaises(BrowserNotReady):
+            await browser.wait_ready()
+        self.assertLess(page.now - started, 8)
+
+    async def test_a_page_that_does_not_say_its_age_is_loaded_again(self):
+        browser, page = await self.cold(loads=3, boots=10**6, later=(0, 0))
+        page.age = lambda: None
+        async def answer(expression, **options):
+            page.ready = page.loaded = page.navigations > 1
+            return await Page.evaluate(page, expression, **options)
+        browser.evaluate = answer
+        self.assertEqual((await browser.account()), {"id": 7})
+        self.assertEqual(page.navigations, 2)
 
     async def test_qobuz_down_is_said_while_the_page_still_loads(self):
         browser, page = await self.cold(loads=80, probe=(503, 0))

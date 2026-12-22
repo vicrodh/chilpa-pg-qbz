@@ -67,9 +67,12 @@ PAGE_AGE = (
 # only starts it over.
 FINISHED_SECONDS = 20
 STUCK_SECONDS = 120
-# Loads after the first until the account answers. A page that needs more does
-# not work; Firefox starts anew once nobody asked for a while.
-MAX_RELOADS = 3
+# A page that keeps finishing without its player is loaded again for as long as
+# somebody asks, but further apart: the first three reloads as soon as the rules
+# above allow, the next a minute after the last load, and from then on this far.
+# With the wait of the call that notices, a page that works again is back
+# within two minutes, and one that never does is loaded under 40 times an hour.
+RELOAD_SECONDS = 90
 
 
 class BrowserQobuzOutage(RuntimeError):
@@ -130,7 +133,7 @@ class Browser:
         self.reloaded = None
         # When the player's page was last asked for, whether Qobuz was asked
         # about that load, and how many loads followed the first.
-        self.navigated = None
+        self.navigated = time.monotonic()
         self.questioned = False
         self.reloads = 0
 
@@ -315,9 +318,12 @@ class Browser:
             return float("inf")
         if age >= 0:
             return age / 1000
-        if self.navigated is None:
-            self.navigated = time.monotonic()
         return -1 if time.monotonic() - self.navigated < STUCK_SECONDS else float("inf")
+
+    def distance(self):
+        """Seconds between two loads of the page: longer after each reload,
+        until the account answers."""
+        return min(RELOAD_SECONDS, 30 * (self.reloads - 1))
 
     async def still_loading(self):
         """Whether a page without its player may yet show it by itself."""
@@ -390,7 +396,7 @@ class Browser:
                 raise not_ready
             self.questioned = True
             await self.blame(not_ready)
-        if state == "loading" and self.headless and self.reloads < MAX_RELOADS:
+        if state == "loading" and self.headless and time.monotonic() - self.navigated >= self.distance():
             answers = await self.probe()
             asked = self.probed[0]
             # One reload per answer of Qobuz: the failures that share an answer
@@ -419,10 +425,11 @@ class Browser:
 
     async def probe(self):
         """Qobuz's answers to PROBE, [API, player], 0 for none. Asked at most
-        once in PROBE_SECONDS, and only by an operation that already failed; a
-        probe that fails answers [0, 0]."""
+        once in PROBE_SECONDS, or as seldom as the page is loaded again, and
+        only by an operation that already failed; a probe that fails answers
+        [0, 0]."""
         now = time.monotonic()
-        if self.probed and now - self.probed[0] < PROBE_SECONDS:
+        if self.probed and now - self.probed[0] < max(PROBE_SECONDS, self.distance()):
             return self.probed[1]
         answers = [0, 0]
         try:
