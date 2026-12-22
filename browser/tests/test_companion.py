@@ -310,7 +310,9 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         """The real capture, with `cat` for FFmpeg: once the collector stops on a
         difference, nothing reads FFmpeg's output, and feeding it must not wait."""
         decoder = Path(self.temp.name) / "decoder"
-        decoder.write_text("#!/bin/sh\nexec cat\n")
+        # What it says names a file by a path longer than what the log keeps.
+        named = "/home/Ana P\u00e9rez/" + "music/" * 200 + "x: Invalid data"
+        decoder.write_text(f"#!/bin/sh\necho '{named}' >&2\nexec cat\n", encoding="utf-8")
         decoder.chmod(0o755)
         mib = 1 << 20
         form = {"codec": "flac", "sample_rate": 44100, "channels": 2, "bits": 16, "frames": 4 * mib // 4, "md5": ""}
@@ -336,9 +338,11 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         job.format, job.size, job.header = {**form, "codec": "wav"}, len(prefix) + length, len(prefix)
         job.path.write_bytes(prefix + bytes([1]) * 65536)
         job.available = len(prefix) + 65536
+        info = {}
         with self.assertRaisesRegex(RuntimeError, "A retried capture decoded different audio"):
             await asyncio.wait_for(
-                self.companion.capture(job, {}, lambda stage: None, {}, time.monotonic() + 180), 15)
+                self.companion.capture(job, {}, lambda stage: None, info, time.monotonic() + 180), 15)
+        self.assertEqual(info["ffmpeg"], "<path>: Invalid data")
         self.assertEqual(job.path.read_bytes()[:job.available], prefix + bytes([1]) * 65536)
 
     def events(self):
