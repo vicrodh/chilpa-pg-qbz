@@ -220,6 +220,23 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         browser.close.assert_not_called()
         self.assertIsNone(self.setup.task)
 
+    async def test_the_sign_in_ends_while_chilpa_still_reads_the_form(self):
+        # Chilpa stops reading a form that waits after ten minutes of it. The
+        # end, and the question about Qobuz before it, must come sooner.
+        limits = []
+        def timeout(seconds):
+            limits.append(seconds)
+            return asyncio.timeout(0)
+        async def start(**_):
+            await asyncio.Event().wait()
+        self.companion.start_browser = start
+        with patch("setup.asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": timeout})):
+            await self.setup.action({"action": "login"})
+            await self.setup.task
+        self.assertEqual(self.setup.phase, "login")
+        self.assertEqual(len(limits), 1)
+        self.assertLess(limits[0] + driver.PROBE_WAIT, 600)
+
     async def test_success_returns_to_credentials_step_and_closes_firefox(self):
         browser = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=True, close=AsyncMock(), remember_session=AsyncMock())
         async def start(**_):

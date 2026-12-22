@@ -8,6 +8,10 @@ from urllib.parse import unquote, urlsplit
 from driver import BrowserQobuzOutage
 from launch import candidates, flatpak_available, normalize, snap_firefox
 
+# Ten minutes to sign in, less the time to say it ended: Chilpa stops reading
+# the form ten minutes after it began to wait, and would never show the end.
+SIGN_IN_SECONDS = 590
+
 
 class Setup:
     def __init__(self, companion):
@@ -171,7 +175,7 @@ class Setup:
         companion = self.companion
         signed_in = False
         try:
-            async with asyncio.timeout(600):
+            async with asyncio.timeout(SIGN_IN_SECONDS):
                 if companion.idle_task:
                     companion.idle_task.cancel()
                 async with companion.browser_lock:
