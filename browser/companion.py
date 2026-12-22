@@ -192,7 +192,7 @@ class Companion:
 
     async def start_browser(self, visible=False):
         async with self.browser_lock:
-            if self.browser and self.browser.process.returncode is None:
+            if self.browser and self.browser.process.returncode is None and self.browser.connected:
                 return
             if self.browser:
                 await self.browser.close()

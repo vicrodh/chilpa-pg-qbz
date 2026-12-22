@@ -172,7 +172,7 @@ class Setup:
                 companion.session = None
                 await companion.start_browser(visible=True)
                 while True:
-                    if companion.browser.process.returncode is not None:
+                    if companion.browser.process.returncode is not None or not companion.browser.connected:
                         raise RuntimeError("Firefox was closed before signing in")
                     try:
                         await companion.account(refresh=True)

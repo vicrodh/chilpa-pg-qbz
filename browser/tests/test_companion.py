@@ -11,10 +11,12 @@ import unittest
 from unittest.mock import patch, AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 from companion import CAPTURE_ATTEMPTS, Companion, Job
-from driver import BrowserQobuzOutage, BrowserSessionExpired
+from driver import Browser, BrowserQobuzOutage, BrowserSessionExpired
+from bidi_fixture import ClosedSocket, live_process
 from launch import command, normalize, storage_paths
 from pcm import header
 
@@ -295,7 +297,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         form = {"codec": "flac", "sample_rate": 44100, "channels": 2, "bits": 16, "frames": 4 * mib // 4, "md5": ""}
         class Page:
             def __init__(self):
-                self.sent, self.process = 0, SimpleNamespace(returncode=None)
+                self.sent, self.process, self.connected = 0, SimpleNamespace(returncode=None), True
                 self.reset_player, self.local = AsyncMock(), AsyncMock()
             def value(self):
                 chunk = bytes(min(mib, 4 * mib - self.sent))
@@ -819,7 +821,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.companion.last_error_status, 502)
 
     async def test_account_reloads_a_failed_page_only_when_no_preparation_holds_it(self):
-        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), account=AsyncMock(return_value={"id": 1}), close=AsyncMock())
+        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=True, account=AsyncMock(return_value={"id": 1}), close=AsyncMock())
         self.companion.browser = browser
         await self.companion.account(refresh=True)
         browser.account.assert_awaited_with(reload=True)
@@ -863,6 +865,42 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.companion.capture.await_count, CAPTURE_ATTEMPTS)
         self.assertEqual(job.error_code, "capture_stalled")
         self.assertEqual(job.error_status, 0)
+
+    async def test_a_browser_whose_control_connection_closed_is_replaced(self):
+        # Firefox lives on, but every command on its closed connection would
+        # fail at once: the next operation starts a fresh browser.
+        self.companion.args.mode, self.companion.args.firefox, self.companion.args.profile = "native", "", None
+        live = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=True, close=AsyncMock())
+        self.companion.browser = live
+        with patch("companion.Browser") as made:
+            await self.companion.start_browser()
+        made.assert_not_called()
+        live.close.assert_not_awaited()
+        closed = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=False, close=AsyncMock())
+        fresh = SimpleNamespace(start=AsyncMock())
+        self.companion.browser = closed
+        with patch("companion.Browser", return_value=fresh) as made, \
+                patch("companion.profile_for", return_value=Path(self.temp.name)):
+            await self.companion.start_browser()
+        closed.close.assert_awaited_once()
+        made.assert_called_once()
+        fresh.start.assert_awaited_once()
+        self.assertIs(self.companion.browser, fresh)
+        self.companion.browser = None
+
+    async def test_session_on_a_closed_control_connection_answers_in_json(self):
+        # Chilpa reads the helper's reply as JSON; a closed connection gave a
+        # plain-text 500, shown as "Invalid browser reply".
+        browser = Browser(Path(self.temp.name), "fixture")
+        browser.context = "page"
+        browser.ws = ClosedSocket()
+        browser.process = live_process()
+        self.companion.browser = browser
+        self.companion.start_browser = AsyncMock()
+        response = await self.client.post("/session", headers={"Authorization": "Bearer " + self.companion.key}, json={})
+        self.assertEqual(response.status, 409)
+        self.assertEqual(response.content_type, "application/json")
+        self.assertTrue((await response.json())["error"])
 
     async def test_stop_does_not_cut_short_a_cancellation_under_way(self):
         job = Job("42", 27, "new", self.companion.cache / "pending.wav")

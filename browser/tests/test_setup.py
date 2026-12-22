@@ -11,8 +11,11 @@ import unittest.mock
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from setup import Setup
 from driver import Browser, BrowserPageOperationError, BrowserQobuzOutage, BrowserSessionExpired
+from bidi_fixture import ClosedSocket, live_process
+from websockets.protocol import State
 
 
 class SetupTests(unittest.IsolatedAsyncioTestCase):
@@ -124,7 +127,7 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_graceful_shutdown_finishes_before_process_termination(self):
         browser = Browser(self.root, "fixture")
-        browser.ws = SimpleNamespace(close=AsyncMock())
+        browser.ws = SimpleNamespace(state=State.OPEN, close=AsyncMock())
         browser.command = AsyncMock()
         process = SimpleNamespace(returncode=None, terminate=unittest.mock.Mock(), kill=unittest.mock.Mock())
         async def finish():
@@ -139,7 +142,7 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
     async def test_flatpak_profile_finishes_flushing_before_instance_cleanup(self):
         browser = Browser(self.root, "", mode="flatpak")
         browser.instance = "owned-instance"
-        browser.ws = SimpleNamespace(close=AsyncMock())
+        browser.ws = SimpleNamespace(state=State.OPEN, close=AsyncMock())
         browser.command = AsyncMock()
         process = SimpleNamespace(returncode=None)
         async def finish():
@@ -154,8 +157,39 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
             await browser.close()
         process.wait.assert_awaited_once()
 
+    async def test_closing_a_browser_whose_connection_closed_does_not_wait_for_it(self):
+        # browser.close never reached Firefox: waiting for it to exit on its
+        # own only delays the fresh browser that replaces it.
+        browser = Browser(self.root, "fixture")
+        browser.ws = ClosedSocket()
+        browser.process = live_process()
+        await browser.close()
+        self.assertEqual(browser.process.order, ["terminate", "wait"])
+
+    async def test_sign_in_ends_when_the_control_connection_closes(self):
+        # Firefox lives on, but the window can no longer be controlled: the
+        # sign-in ends instead of waiting, and no hidden browser replaces it.
+        browser = Browser(self.root, "fixture")
+        browser.ws = ClosedSocket(State.OPEN)
+        browser.process = live_process()
+        async def start(**_):
+            self.companion.browser = browser
+        self.companion.start_browser.side_effect = start
+        async def account(**_):
+            return await browser.account()
+        self.companion.account.side_effect = account
+        with patch("setup.asyncio.sleep", new=AsyncMock()):
+            await self.setup.action({"action": "login"})
+            await asyncio.gather(self.setup.task, return_exceptions=True)
+        self.assertEqual(self.setup.phase, "login")
+        self.assertEqual(self.setup.problem, "Sign-in did not complete. Try again in Firefox.")
+        self.assertEqual(self.setup.problem_code, "")
+        self.companion.start_browser.assert_awaited_once()
+        self.companion.account.assert_called_once()
+        browser.process.terminate.assert_called_once()
+
     async def test_cancel_closes_only_the_owned_browser_and_stops_login(self):
-        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), close=AsyncMock(), remember_session=AsyncMock())
+        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=True, close=AsyncMock(), remember_session=AsyncMock())
         async def start(**_):
             self.companion.browser = browser
         self.companion.start_browser.side_effect = start
@@ -178,7 +212,7 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.setup.task)
 
     async def test_success_returns_to_credentials_step_and_closes_firefox(self):
-        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), close=AsyncMock(), remember_session=AsyncMock())
+        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=True, close=AsyncMock(), remember_session=AsyncMock())
         async def start(**_):
             self.companion.browser = browser
         self.companion.start_browser.side_effect = start
@@ -324,7 +358,7 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         browser.reset_player.assert_awaited_once()
 
     async def test_failed_cold_session_check_does_not_report_login_success(self):
-        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), close=AsyncMock(), remember_session=AsyncMock())
+        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=True, close=AsyncMock(), remember_session=AsyncMock())
         async def start(**_):
             self.companion.browser = browser
         self.companion.start_browser.side_effect = start
@@ -477,7 +511,7 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
     def _sign_in_browser(self, failures):
         """A visible browser whose account check fails with each of `failures`
         in turn; the user closes Firefox after the last one if it fails."""
-        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), close=AsyncMock(), remember_session=AsyncMock())
+        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=True, close=AsyncMock(), remember_session=AsyncMock())
         async def start(**_):
             self.companion.browser = browser
         self.companion.start_browser.side_effect = start

@@ -9,6 +9,8 @@ import socket
 import sys
 from urllib.parse import urlsplit
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 from launch import command as launch_command, external_environment
 
 ROOT = Path(__file__).resolve().parent
@@ -40,6 +42,10 @@ class BrowserQobuzOutage(RuntimeError):
             f"Qobuz is temporarily unavailable (HTTP {self.status}). "
             "This is a Qobuz issue, not Chilpa; please wait for Qobuz to resolve it."
         )
+
+
+class BrowserDisconnected(RuntimeError):
+    """The control connection to Firefox closed; the process may live on."""
 
 
 class BrowserSessionExpired(RuntimeError):
@@ -130,17 +136,25 @@ class Browser:
         async with self.lock:
             self.sequence += 1
             ident = self.sequence
-            await self.ws.send(
-                json.dumps({"id": ident, "method": method, "params": params})
-            )
-            while True:
-                result = json.loads(await asyncio.wait_for(self.ws.recv(), 25))
-                if result.get("id") != ident:
-                    self._observe_event(result)
-                    continue
-                if result.get("type") == "error":
-                    raise RuntimeError("Firefox control command failed")
-                return result.get("result", {})
+            try:
+                await self.ws.send(
+                    json.dumps({"id": ident, "method": method, "params": params})
+                )
+                while True:
+                    result = json.loads(await asyncio.wait_for(self.ws.recv(), 25))
+                    if result.get("id") != ident:
+                        self._observe_event(result)
+                        continue
+                    if result.get("type") == "error":
+                        raise RuntimeError("Firefox control command failed")
+                    return result.get("result", {})
+            except ConnectionClosed as error:
+                raise BrowserDisconnected("Firefox control connection closed") from error
+
+    @property
+    def connected(self):
+        """Whether commands can still reach Firefox."""
+        return self.ws is not None and self.ws.state is State.OPEN
 
     async def evaluate(self, expression, *, user_activation=False):
         result = await self.command(
@@ -415,7 +429,8 @@ class Browser:
         raise RuntimeError("The player delivered no initial media after one retry")
 
     async def close(self):
-        requested_close = self.ws is not None
+        # Over a closed connection browser.close cannot reach Firefox.
+        requested_close = self.connected
         if self.ws:
             try:
                 await asyncio.wait_for(self.command("browser.close", {}), 2)
