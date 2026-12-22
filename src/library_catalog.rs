@@ -493,6 +493,20 @@ impl LibraryCatalog {
     fault
   }
 
+  /// Our own deadline ran out before any answer. Deferred and transient
+  /// like a server error, but nothing answered that Qobuz is down: a slow
+  /// network runs it out as well.
+  fn timed_out(progress: &mut Progress) -> RpcFault {
+    let seconds = 10;
+    let message =
+      format!("The library request got no answer within {} s", NETWORK_TIMEOUT.as_secs());
+    progress.retry_at = Some(Instant::now() + Duration::from_secs(seconds));
+    progress.last_error = Some(message.clone());
+    let mut fault = RpcFault::new(-32000, message);
+    fault.data = Some(json!({"retry_after_ms":seconds * 1000,"transient":true}));
+    fault
+  }
+
   fn discard(
     account: &AccountIndex,
     progress: &mut Progress,
@@ -530,10 +544,11 @@ impl LibraryCatalog {
 
   async fn revisions(
     remote: &impl LibraryRemote,
-  ) -> Result<qobuz_api::library_pages::LibraryRevisions, qobuz_api::ApiError> {
+    progress: &mut Progress,
+  ) -> Result<qobuz_api::library_pages::LibraryRevisions, RpcFault> {
     match tokio::time::timeout(NETWORK_TIMEOUT, remote.revisions()).await {
-      Ok(result) => result,
-      Err(_) => Err(qobuz_api::ApiError::ServerError(504)),
+      Ok(result) => result.map_err(|error| Self::defer(progress, error)),
+      Err(_) => Err(Self::timed_out(progress)),
     }
   }
 
@@ -636,8 +651,7 @@ impl LibraryCatalog {
     let started = Instant::now();
     if progress.work.is_none() {
       if progress.planned.is_none() {
-        let revisions =
-          Self::revisions(remote).await.map_err(|error| Self::defer(progress, error))?;
+        let revisions = Self::revisions(remote, progress).await?;
         let previous = account.index.revisions().map_err(fault)?;
         if !projection_pending
           && status.generation > 0
@@ -728,8 +742,7 @@ impl LibraryCatalog {
         if started.elapsed() >= STEP_BUDGET {
           return Ok(());
         }
-        let current =
-          Self::revisions(remote).await.map_err(|error| Self::defer(progress, error))?;
+        let current = Self::revisions(remote, progress).await?;
         let work = progress.work.as_ref().expect("library synchronization");
         let mutations = work.mutations;
         let changed_during_sync =
@@ -797,7 +810,7 @@ impl LibraryCatalog {
           let error = located(source, work.offset, error);
           return Err(Self::discard(account, progress, None, error));
         }
-        Err(_) => return Err(Self::defer(progress, qobuz_api::ApiError::ServerError(504))),
+        Err(_) => return Err(Self::timed_out(progress)),
       };
       if page.total.is_some_and(|total| work.source_total.is_some_and(|before| before != total)) {
         let error = qobuz_api::ApiError::ApiResponse(

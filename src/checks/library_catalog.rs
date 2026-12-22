@@ -676,3 +676,31 @@ fn a_deferred_outage_keeps_its_fields_and_is_localized() {
   fault.localize(true);
   assert!(fault.message.contains("(error HTTP 503)"), "{}", fault.message);
 }
+
+#[tokio::test]
+async fn a_page_past_our_own_deadline_is_retried_without_blaming_qobuz() {
+  // Nothing answered 502, 503 or 504: our own ten seconds ran out, which a
+  // slow network does as well as a slow Qobuz.
+  let directory = tempfile::tempdir().unwrap();
+  let account = account(directory.path());
+  let remote = RemoteFixture::new();
+  let catalog = LibraryCatalog::default();
+  let mut progress = Progress::default();
+  *remote.delay_once.lock().unwrap() = Some(NETWORK_TIMEOUT + Duration::from_millis(50));
+  let mut fault = catalog.advance(&remote, &account, &mut progress, false).await.unwrap_err();
+  let data = fault.data.clone().expect("a deferred fault says when to retry");
+  // Retried as before.
+  assert_eq!(data["transient"], true, "{data}");
+  assert_eq!(data["retry_after_ms"], 10_000, "{data}");
+  assert!(data.get("terminal").is_none(), "{data}");
+  assert!(progress.retry_at.is_some());
+  // But not named an outage, in either language.
+  assert!(data.get("kind").is_none(), "{data}");
+  assert!(data.get("status").is_none(), "{data}");
+  for spanish in [false, true] {
+    fault.localize(spanish);
+    assert!(!fault.message.contains("Qobuz is temporarily unavailable"), "{}", fault.message);
+    assert!(!fault.message.contains("Qobuz no responde"), "{}", fault.message);
+    assert!(!fault.message.contains("HTTP 504"), "{}", fault.message);
+  }
+}
