@@ -613,6 +613,17 @@ class SlowLoadTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(took, 20)
         self.assertEqual(page.navigations, 2)
 
+    async def test_a_page_loaded_by_another_while_qobuz_was_asked_is_left_to_load(self):
+        browser, page = await self.cold(loads=3, boots=10**6)
+        async def answer():
+            # A preparation, done since, asked for the page anew.
+            page.loads, page.boots, page.navigated = 40, 0, page.now
+            return json.dumps([401, 200])
+        page.now += 60
+        page.probe = answer
+        self.assertIsNotNone(await self.ask(browser, page, 100))
+        self.assertEqual(page.navigations, 1)
+
     async def test_reloads_are_few_in_one_cold_start(self):
         for loads in (None, 3):
             with self.subTest(loads=loads):
