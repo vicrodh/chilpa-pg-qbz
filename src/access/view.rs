@@ -94,15 +94,15 @@ impl AccessController {
       "waiting" => {
         actions.push(action("cancel", "Cancel", "Cancelar", json!([])));
         text(
-          "Finish signing in in Firefox. This step expires after ten minutes.",
-          "Inicia sesión en Firefox. Chilpa conservará la sesión en su perfil propio y comprobará la conexión automáticamente.",
+          "Finish signing in in the Firefox window. This page updates by itself; there is no need to press anything. This step expires after ten minutes.",
+          "Termina de iniciar sesi\u{f3}n en la ventana de Firefox. Esta p\u{e1}gina se actualiza sola; no hace falta presionar nada. Este paso vence a los diez minutos.",
         )
       }
       "checking" => {
         actions.push(action("cancel", "Cancel", "Cancelar", json!([])));
         text(
-          "Checking that Firefox retains your Qobuz session for playback.",
-          "Comprobando que Firefox conserva tu sesión de Qobuz para reproducir música.",
+          "Checking that Firefox kept your Qobuz session for playback. This page updates by itself; there is no need to press anything.",
+          "Comprobando que Firefox conserva tu sesi\u{f3}n de Qobuz para reproducir m\u{fa}sica. Esta p\u{e1}gina se actualiza sola; no hace falta presionar nada.",
         )
       }
       "verify" | "ready" if !connected => {
@@ -179,12 +179,30 @@ impl AccessController {
     } else if let Some(problem) = setup["playback_error"].as_str().filter(|problem| !problem.is_empty()) {
       push_notice(problem.into());
     }
+    // While Firefox has the turn Chilpa reads this form every `refresh_ms` and
+    // keeps it on screen. For "pending" and "running" it also reads it on a
+    // timer of its own, which empties the form each time: "waiting" is neither.
+    // The user may take minutes to sign in; the check after it takes seconds.
+    // Nothing here may change between two reads of one phase, or it is redrawn.
+    let account = || text("Qobuz account", "Cuenta de Qobuz");
+    let (status, label, refresh_ms) = match phase {
+      "waiting" => {
+        ("waiting", text("Waiting for Firefox\u{2026}", "Esperando a Firefox\u{2026}"), 5000)
+      }
+      "checking" => (
+        "waiting",
+        text("Checking your Qobuz session\u{2026}", "Comprobando tu sesi\u{f3}n de Qobuz\u{2026}"),
+        3000,
+      ),
+      _ if connected => ("ready", account(), 0),
+      _ => ("pending", account(), 0),
+    };
     let mut document = json!({
-      "status":{"phase":if connected {"ready"} else if matches!(phase, "waiting" | "checking") {"running"} else {"pending"},"label":text("Qobuz account","Cuenta de Qobuz")},
+      "status":{"phase":status,"label":label},
       "wizard":{"steps":[{"label":"Firefox","state":if step > 1 {"complete"} else {"pending"}},
         {"label":text("Sign in","Iniciar sesión"),"state":if step > 2 {"complete"} else {"pending"}},
         {"label":text("Credentials","Credenciales"),"state":if connected {"complete"} else {"pending"}}],
-        "step":step,"title":"Qobuz","description":message,"waiting":matches!(phase, "waiting" | "checking"),"refresh_ms":if matches!(phase, "waiting" | "checking") {2000} else {0}},
+        "step":step,"title":"Qobuz","description":message,"waiting":refresh_ms > 0,"refresh_ms":refresh_ms},
       "notices":notices,"form":{"fields":fields,"actions":actions},"values":values});
     if state.last_form != document {
       state.revision += 1;

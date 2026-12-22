@@ -406,3 +406,128 @@ async fn a_catalog_call_waits_for_a_cold_start_without_holding_the_settings() {
   assert_eq!(status.await.expect("held by the read").unwrap()["signed_in"], false);
   read.abort();
 }
+
+/// Whether each of Chilpa's two timers runs on a form, as v0.1.5 decides it:
+/// PluginManager's accountSetupPoll, which empties the form on every read, and
+/// PluginSettingsForm's own, which keeps it.
+fn timers(form: &Value) -> (bool, bool) {
+  let wizard = &form["wizard"];
+  let emptying = matches!(form["status"]["phase"].as_str(), Some("pending" | "running"))
+    && wizard["waiting"] != false;
+  let keeping = wizard["waiting"] == true && wizard["refresh_ms"].as_u64().unwrap_or(0) > 0;
+  (emptying, keeping)
+}
+
+#[tokio::test]
+async fn waiting_for_firefox_is_said_and_read_again_without_emptying_the_form() {
+  let phase = Arc::new(Held::new("waiting"));
+  let now = phase.clone();
+  let helper = Helper::new(move |_, _| setup(*now.lock().unwrap(), false)).await;
+  let api = QobuzClient::new().unwrap();
+  for (language, step, every, label, described) in [
+    (
+      "en",
+      "waiting",
+      5000,
+      "Waiting for Firefox\u{2026}",
+      ["in the Firefox window", "ten minutes"],
+    ),
+    (
+      "es",
+      "waiting",
+      5000,
+      "Esperando a Firefox\u{2026}",
+      ["en la ventana de Firefox", "diez minutos"],
+    ),
+    (
+      "en",
+      "checking",
+      3000,
+      "Checking your Qobuz session\u{2026}",
+      ["that Firefox kept", "by itself"],
+    ),
+    (
+      "es",
+      "checking",
+      3000,
+      "Comprobando tu sesi\u{f3}n de Qobuz\u{2026}",
+      ["que Firefox conserva", "se actualiza sola"],
+    ),
+  ] {
+    *phase.lock().unwrap() = step;
+    let access = helper.access();
+    let form = access.form(&api, language).await;
+    assert_eq!(timers(&form), (false, true), "{form}");
+    assert_eq!(form["status"]["phase"], "waiting");
+    assert_eq!(form["status"]["label"], label);
+    assert_eq!(form["wizard"]["refresh_ms"], every);
+    let description = form["wizard"]["description"].as_str().unwrap();
+    let alone =
+      if language == "en" { "no need to press anything" } else { "no hace falta presionar nada" };
+    for part in described.into_iter().chain([alone]) {
+      assert!(description.contains(part), "{description}");
+    }
+    assert_eq!(form["form"]["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(form["form"]["actions"][0]["key"], "cancel");
+    // Read again, not a byte of it moves: nothing is drawn anew.
+    if language == "en" {
+      tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    assert_eq!(access.form(&api, language).await.to_string(), form.to_string());
+  }
+}
+
+#[tokio::test]
+async fn the_end_of_the_wait_stops_the_reads_and_is_announced_once() {
+  let state = Arc::new(Held::new(json!({"phase":"waiting"})));
+  let now = state.clone();
+  let helper = Helper::new(move |path, body| {
+    let mut state = now.lock().unwrap();
+    match (path, body["action"].as_str()) {
+      ("session", _) => return account("t", 42),
+      (_, Some("cancel")) => *state = json!({"phase":"login"}),
+      (_, Some("verified")) => *state = json!({"phase":"ready"}),
+      _ => {}
+    }
+    (200, state.clone())
+  })
+  .await;
+  let api = QobuzClient::new().unwrap();
+  let access = helper.access();
+  // What Chilpa reads as a sign-in that just finished.
+  let finished = |before: &Value, after: &Value| {
+    before["status"]["phase"] != "ready" && after["status"]["phase"] == "ready"
+  };
+  let mut forms = vec![access.form(&api, "en").await];
+  for next in ["checking", "verify", "verify"] {
+    *state.lock().unwrap() = json!({"phase":next});
+    forms.push(access.form(&api, "en").await);
+  }
+  assert_eq!(forms.windows(2).filter(|pair| finished(&pair[0], &pair[1])).count(), 1);
+  let waits: Vec<bool> = forms.iter().map(|form| form["wizard"]["waiting"] == true).collect();
+  assert_eq!(waits, [true, true, false, false]);
+  assert_eq!(forms[2]["status"]["phase"], "ready");
+  assert_eq!(forms[2]["status"]["label"], "Qobuz account");
+  assert_eq!(timers(&forms[2]), (false, false));
+
+  // An error and Cancel both go back to the sign-in, and nothing reads on.
+  let access = helper.access();
+  let api = QobuzClient::new().unwrap();
+  let failed = json!({"phase":"login","problem":"Sign-in did not complete."});
+  for (end, notices) in [(failed, 1), (Value::Null, 0)] {
+    *state.lock().unwrap() = json!({"phase":"waiting"});
+    let waiting = access.form(&api, "en").await;
+    if end.is_null() {
+      let press = json!({"revision":waiting["revision"],"action":"cancel","values":{}});
+      access.apply(&api, "en", press).await;
+    } else {
+      *state.lock().unwrap() = end;
+    }
+    let form = access.form(&api, "en").await;
+    assert_ne!(form["revision"], waiting["revision"]);
+    assert_eq!(form["status"]["phase"], "pending");
+    assert_eq!(form["form"]["actions"][0]["key"], "login");
+    assert_eq!(form["notices"].as_array().unwrap().len(), notices);
+    assert_eq!(timers(&form), (false, false));
+  }
+}
