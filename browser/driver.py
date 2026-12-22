@@ -217,14 +217,19 @@ class Browser:
             + "\n},{once:true});}"
         )
         await self.command("script.addPreloadScript", {"functionDeclaration": code})
-        await self.command(
-            "browsingContext.navigate",
-            {
-                "context": self.context,
-                "url": "https://play.qobuz.com/",
-                "wait": "complete",
-            },
-        )
+        try:
+            await self.command(
+                "browsingContext.navigate",
+                {
+                    "context": self.context,
+                    "url": "https://play.qobuz.com/",
+                    "wait": "complete",
+                },
+            )
+        except asyncio.TimeoutError:
+            # The page goes on loading, and its readiness is asked apart from
+            # this. Closing Firefox here would only start a slow machine over.
+            pass
         if not self.headless and landing:
             tab = await self.command("browsingContext.create", {"type": "tab"})
             self.ui = tab["context"]

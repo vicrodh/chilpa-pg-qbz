@@ -98,8 +98,14 @@ class Setup:
         self.problem_code = ""
         self.problem_status = 0
 
+    @property
+    def recoverable(self):
+        """At sign-in only because a verified session looked expired: the
+        account is worth asking for again without the user."""
+        return self.phase == "login" and getattr(self.companion, "lapsed_at", None) is not None
+
     def snapshot(self):
-        return {"phase": self.phase, "problem": self.problem, "problem_code": self.problem_code,
+        return {"phase": self.phase, "recoverable": self.recoverable, "problem": self.problem, "problem_code": self.problem_code,
                 "problem_status": self.problem_status, "playback_error": getattr(self.companion, "last_error", ""),
                 "playback_error_code": getattr(self.companion, "last_error_code", ""),
                 "playback_error_status": getattr(self.companion, "last_error_status", 0), "found": self.found,
@@ -109,6 +115,10 @@ class Setup:
 
     async def action(self, body):
         action = body.get("action", "status")
+        if action in ("verified", "disconnect", "cancel", "detect", "select", "change"):
+            # What the user chose stands: an account that answers later does
+            # not undo it (Companion.recovered).
+            self.companion.lapsed_at = None
         if action == "verified":
             with open(self.file, "w", opener=lambda p, f: os.open(p, f, 0o600)) as output:
                 json.dump({"mode": self.companion.args.mode, "path": self.companion.args.firefox, "verified": True, "ffmpeg": self.companion.args.ffmpeg}, output)
@@ -149,6 +159,7 @@ class Setup:
         elif action == "login" and self.phase not in ("waiting", "checking"):
             if any(not job.finished.is_set() for job in self.companion.jobs.values()):
                 raise ValueError("Wait for audio preparation to finish before signing in")
+            self.companion.lapsed_at = None
             self.phase, self.problem, self.problem_code, self.problem_status = "waiting", "", "", 0
             self.task = asyncio.create_task(self.login())
         elif action == "change":

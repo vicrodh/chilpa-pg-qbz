@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from aiohttp import web
-from driver import Browser, BrowserQobuzOutage, BrowserSessionExpired, BrowserPageOperationError
+from driver import Browser, BrowserNotReady, BrowserQobuzOutage, BrowserSessionExpired, BrowserPageOperationError
 from pcm import header as wave_header
 from launch import external_environment, profile_for
 from startup_trace import StartupTrace
@@ -32,6 +32,16 @@ MAX_JOBS = 2
 # for within it skips the browser's start and the app's load, seconds of waiting.
 IDLE_BROWSER_SECONDS = 120
 CAPTURE_ATTEMPTS = 3
+# The longest one call waits, for the account and for a track's first audio
+# together. The plugin allows 19 s and Chilpa's relay, on Windows, cuts at 20.
+# What it waits for goes on, and the next call finds it further along.
+CALL_SECONDS = 17
+# An expired session is judged by polling the page for seconds; asked again
+# within this time, one look at the page answers.
+LAPSE_SECONDS = 60
+# Warming may start Firefox, up to driver.STARTUP_SECONDS, and load the page.
+# Cut short it closes the Firefox another call may be waiting for.
+WARM_SECONDS = 60
 # Seconds without a byte from the player before a capture counts as stalled.
 STALL_SECONDS = 20
 # Qobuz plays one stream per account, so one track is prepared at a time, and a
@@ -155,6 +165,11 @@ class Companion:
         self.last_track = None
         self.session = None
         self.session_at = 0
+        # The account check under way, shared by everyone who asks meanwhile.
+        self.check = None
+        # When a verified session was judged expired, until the account answers
+        # or the user chooses something else.
+        self.lapsed_at = None
         self.browser_lock = asyncio.Lock()
         self.jobs = {}
         self.tickets = {}
@@ -220,6 +235,66 @@ class Companion:
         self.session_at = time.monotonic()
         return self.session
 
+    async def signed_in(self, deadline):
+        """The account, from the one check everybody shares. A caller whose
+        time runs out leaves the check running for the next."""
+        if self.check is None or self.check.done():
+            self.check = asyncio.create_task(self.check_account())
+            # A check nobody waits for any more fails for the next to see.
+            self.check.add_done_callback(lambda task: task.cancelled() or task.exception())
+        check = self.check
+        await asyncio.wait({check}, timeout=max(0, deadline - time.monotonic()))
+        if not check.done() or check.cancelled():
+            raise BrowserNotReady("Firefox is still starting")
+        try:
+            account = check.result()
+        except asyncio.TimeoutError as error:
+            raise BrowserNotReady("Firefox did not answer in time") from error
+        self.recovered()
+        return account
+
+    async def check_account(self):
+        try:
+            if self.recently_lapsed() and not await self.browser.evaluate("!!window.__relay?.ready()"):
+                raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
+            return await self.account()
+        finally:
+            if not self.stopping.is_set():
+                if self.idle_task:
+                    self.idle_task.cancel()
+                self.idle_task = asyncio.create_task(self.close_idle_browser())
+
+    def recently_lapsed(self):
+        browser = self.browser
+        return (self.lapsed_at is not None and time.monotonic() - self.lapsed_at < LAPSE_SECONDS
+                and browser is not None and browser.process.returncode is None and browser.connected)
+
+    def expire(self):
+        """The session was judged expired. Only a verified setup is marked as
+        recoverable: a sign-out is not an expiry."""
+        self.session = None
+        if self.setup:
+            if self.setup.phase == "ready" or (self.lapsed_at is not None and not self.recently_lapsed()):
+                self.lapsed_at = time.monotonic()
+            self.setup.phase = "login"
+
+    def recovered(self):
+        """The account answered. A setup sent to sign in by an expiry is ready
+        again, unless the user chose something since."""
+        if self.lapsed_at is not None and self.setup and self.setup.phase == "login":
+            self.setup.phase = "ready"
+        self.lapsed_at = None
+        if self.last_error_code in ("qobuz_outage", "session_expired"):
+            self.last_error = ""
+            self.last_error_code = ""
+            self.last_error_status = 0
+
+    async def cancel_check(self):
+        if self.check and not self.check.done():
+            self.check.cancel()
+            await asyncio.gather(self.check, return_exceptions=True)
+        self.check = None
+
     def player_free(self):
         """No preparation holds the player's page."""
         return all(job.finished.is_set() for job in self.jobs.values())
@@ -238,6 +313,7 @@ class Companion:
             return web.json_response({"error": "Invalid JSON"}, status=400)
         if not isinstance(body, dict):
             return web.json_response({"error": "Expected object"}, status=400)
+        deadline = self.deadline(body)
         if self.setup:
             # The first detection runs after the handshake; nothing answers before it.
             await self.setup.settled()
@@ -246,6 +322,7 @@ class Companion:
                 try:
                     if body.get("action") in ("login", "disconnect", "cancel", "detect", "select", "change"):
                         await self.cancel_warm()
+                        await self.cancel_check()
                     return web.json_response(await self.setup.action(body))
                 except ValueError as error:
                     return web.json_response({"error": str(error)}, status=400)
@@ -274,6 +351,7 @@ class Companion:
                     return web.json_response(
                         {"error": "Wait for audio preparation to finish"}, status=409
                     )
+                await self.cancel_check()
                 if self.idle_task:
                     self.idle_task.cancel()
                 async with self.browser_lock:
@@ -284,22 +362,18 @@ class Companion:
                 await self.start_browser(visible=True)
                 return web.json_response({"opened": True})
             if request.path == "/session":
-                account = await self.account()
-                if self.last_error_code == "qobuz_outage":
-                    self.last_error = ""
-                    self.last_error_code = ""
-                    self.last_error_status = 0
-                if self.idle_task:
-                    self.idle_task.cancel()
-                self.idle_task = asyncio.create_task(self.close_idle_browser())
-                return web.json_response(account)
+                if self.setup and self.setup.phase in ("waiting", "checking"):
+                    return web.json_response({"error": "Finish signing in first"}, status=409)
+                return web.json_response(await self.signed_in(deadline))
             if request.path == "/resolve":
-                return await self.resolve(body)
+                return await self.resolve(body, deadline)
             return web.json_response({"error": "Unknown operation"}, status=404)
+        except BrowserNotReady:
+            # Nothing is known about the session yet: the setup stays as it is.
+            return web.json_response(
+                {"code": "starting", "error": "Firefox is still starting. Try again in a moment."}, status=503)
         except BrowserSessionExpired:
-            self.session = None
-            if self.setup:
-                self.setup.phase = "login"
+            self.expire()
             self.last_error = "The Firefox session expired. Sign in again in the Qobuz settings."
             self.last_error_code = "session_expired"
             self.last_error_status = 0
@@ -321,7 +395,7 @@ class Companion:
     async def warm_browser(self):
         # Browsing can prepare the page, but must never select an output or play.
         try:
-            async with asyncio.timeout(20):
+            async with asyncio.timeout(WARM_SECONDS):
                 if any(not job.finished.is_set() for job in self.jobs.values()):
                     return
                 await self.start_browser()
@@ -344,7 +418,18 @@ class Companion:
             await asyncio.gather(self.warm_task, return_exceptions=True)
         self.warm_task = None
 
-    async def resolve(self, body):
+    @staticmethod
+    def deadline(body):
+        """When a call must answer: `wait` seconds from now if the plugin has
+        less than the whole time left, as after waiting for a cold start."""
+        wait = body.get("wait")
+        if type(wait) not in (int, float) or not 0 <= wait <= CALL_SECONDS:
+            wait = CALL_SECONDS
+        return time.monotonic() + wait
+
+    async def resolve(self, body, deadline=None):
+        if deadline is None:
+            deadline = self.deadline(body)
         if self.setup and self.setup.phase in ("waiting", "checking"):
             return web.json_response({"error": "Finish signing in first"}, status=409)
         track = str(body.get("track", ""))
@@ -359,7 +444,7 @@ class Companion:
         # After signing out, the account is asked again.
         signed_in = not self.setup or self.setup.phase == "ready"
         if not (signed_in and job and job.finished.is_set() and not job.error):
-            identity = await self.account()
+            identity = await self.signed_in(deadline)
             entitlement = identity["session"].get("entitlements", {})
             if not (
                 entitlement.get("lossless_streaming") or entitlement.get("hires_streaming")
@@ -412,7 +497,7 @@ class Companion:
             job.asked += 1
             job.asked_at = job.created
         try:
-            await asyncio.wait_for(job.first.wait(), 17)
+            await asyncio.wait_for(job.first.wait(), max(0, deadline - time.monotonic()))
         except asyncio.TimeoutError:
             pass
         finally:
@@ -826,9 +911,7 @@ class Companion:
             if isinstance(page_error, BrowserPageOperationError) and len(self.metrics["page_errors"]) < 8:
                 self.metrics["page_errors"].append({"operation": page_error.operation, "terms": page_error.terms})
             if isinstance(error, BrowserSessionExpired):
-                self.session = None
-                if self.setup:
-                    self.setup.phase = "login"
+                self.expire()
                 job.error_code = "session_expired"
                 job.error = "The Firefox session expired. Sign in again in the Qobuz settings."
             elif isinstance(error, BrowserQobuzOutage):
@@ -1027,6 +1110,7 @@ class Companion:
     async def close(self):
         self.stopping.set()
         await self.cancel_warm()
+        await self.cancel_check()
         if self.setup:
             await self.setup.cancel()
         if self.idle_task:

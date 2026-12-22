@@ -1203,5 +1203,169 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
                 self.companion.jobs = {}
 
 
+class ColdStartTests(unittest.IsolatedAsyncioTestCase):
+    """A slow start is not an expired session, and an expiry that was not one
+    heals without the user; a sign-out stays a sign-out."""
+
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.firefox = root / "firefox"
+        self.firefox.write_text("")
+        self.firefox.chmod(0o700)
+        args = SimpleNamespace(data=root / "data", cache=root / "cache", port=0, mode="native",
+                               firefox=str(self.firefox), ffmpeg="/usr/bin/ffmpeg", profile=None, managed=True)
+        self.companion = Companion(args)
+        self.companion.setup = Setup(self.companion)
+        await self.companion.setup.action({"action": "verified"})
+        self.starts = 0
+
+    async def asyncTearDown(self):
+        await self.companion.setup.cancel()
+        self.companion.browser = None
+        await self.companion.close()
+        self.temp.cleanup()
+
+    def player(self, **page):
+        browser = Browser(Path(self.temp.name), "fixture", headless=True)
+        browser.context = "page"
+        browser.process = live_process()
+        browser.ws = SimpleNamespace(state=State.OPEN, close=AsyncMock())
+        browser.close = AsyncMock()
+        page = Page(browser, **page)
+        async def start(visible=False):
+            self.starts += self.companion.browser is None
+            self.companion.browser = browser
+        self.companion.start_browser = start
+        return browser, page
+
+    async def post(self, path, **body):
+        async def read():
+            return body
+        request = SimpleNamespace(path=path, headers={"Authorization": "Bearer " + self.companion.key}, json=read)
+        with patch("driver.asyncio", QuickPolls()):
+            response = await asyncio.wait_for(self.companion.rpc(request), 5)
+        return response.status, json.loads(response.text)
+
+    async def test_a_page_still_loading_is_starting_and_then_answers(self):
+        _, page = self.player(ready=False, loaded=False, probe=(401, 200))
+        status, answer = await self.post("/session")
+        self.assertEqual((status, answer["code"]), (503, "starting"))
+        self.assertEqual(self.companion.setup.phase, "ready")
+        self.assertEqual(self.companion.last_error, "")
+        page.ready = page.loaded = True
+        self.assertEqual(await self.post("/session"), (200, {"id": 7}))
+        self.assertEqual(self.companion.setup.phase, "ready")
+
+    async def test_callers_share_one_start_and_an_early_leaver_does_not_end_it(self):
+        self.player()
+        opened, checks = asyncio.Event(), []
+        async def account(**options):
+            checks.append(options)
+            await opened.wait()
+            self.companion.session = {"id": 7}
+            return self.companion.session
+        self.companion.account = account
+        waiting = [asyncio.create_task(self.post("/session")) for _ in range(5)]
+        status, answer = await self.post("/session", wait=0.05)
+        self.assertEqual((status, answer["code"]), (503, "starting"))
+        waiting.pop().cancel()
+        opened.set()
+        self.assertEqual(await asyncio.gather(*waiting), [(200, {"id": 7})] * 4)
+        self.assertEqual(len(checks), 1)
+
+    async def test_a_track_asked_for_during_a_cold_start_shares_it_within_its_time(self):
+        self.player()
+        checks = []
+        async def account(**options):
+            checks.append(options)
+            await asyncio.Event().wait()
+        self.companion.account = account
+        first = asyncio.create_task(self.post("/session", wait=0.2))
+        started = time.monotonic()
+        status, answer = await self.post("/resolve", track="42", quality=27, wait=0.1)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual((status, answer["code"]), (503, "starting"))
+        self.assertEqual((await first)[0], 503)
+        self.assertEqual(len(checks), 1)
+
+    async def test_an_expiry_that_was_not_one_heals_on_the_next_question(self):
+        _, page = self.player(ready=False, loaded=True, probe=(401, 200))
+        status, answer = await self.post("/session")
+        self.assertEqual((status, answer["code"]), (401, "session_expired"))
+        self.assertEqual(self.companion.setup.phase, "login")
+        self.assertTrue(self.companion.setup.snapshot()["recoverable"])
+        page.ready = True
+        self.assertEqual((await self.post("/session"))[0], 200)
+        snapshot = self.companion.setup.snapshot()
+        self.assertEqual((snapshot["phase"], snapshot["recoverable"]), ("ready", False))
+        self.assertEqual(snapshot["playback_error"], "")
+        self.assertTrue(json.loads(self.companion.setup.file.read_text())["verified"])
+
+    async def test_an_expired_session_is_not_judged_anew_on_every_question(self):
+        browser, page = self.player(ready=False, loaded=True, probe=(401, 200))
+        await self.post("/session")
+        looks = len(page.expressions)
+        for _ in range(5):
+            self.assertEqual((await self.post("/session"))[0], 401)
+        self.assertEqual(len(page.expressions), looks + 5)
+        self.assertEqual((page.probes, page.navigations), (1, 0))
+
+    async def test_what_the_user_chose_after_an_expiry_stays(self):
+        for action in ("disconnect", "cancel", "change", "select", "login"):
+            with self.subTest(action=action):
+                await self.companion.setup.action({"action": "verified"})
+                self.companion.session = self.companion.lapsed_at = None
+                _, page = self.player(ready=False, loaded=True, probe=(401, 200))
+                await self.post("/session")
+                self.assertTrue(self.companion.setup.snapshot()["recoverable"])
+                with patch.object(self.companion.setup, "login", AsyncMock()):
+                    await self.post("/setup", action=action)
+                phase = self.companion.setup.phase
+                self.assertFalse(self.companion.setup.snapshot()["recoverable"])
+                page.ready = True
+                await self.post("/session")
+                self.assertEqual(self.companion.setup.phase, phase)
+                self.assertNotEqual(phase, "ready")
+
+    async def test_a_sign_out_during_a_cold_start_ends_it(self):
+        self.player()
+        started = asyncio.Event()
+        async def account(**_):
+            started.set()
+            await asyncio.Event().wait()
+        self.companion.account = account
+        asked = asyncio.create_task(self.post("/session"))
+        await asyncio.wait_for(started.wait(), 5)
+        await self.post("/setup", action="disconnect")
+        status, answer = await asyncio.wait_for(asked, 5)
+        self.assertEqual((status, answer["code"]), (503, "starting"))
+        self.assertEqual(self.companion.setup.phase, "login")
+        self.assertIsNone(self.companion.session)
+
+    async def test_the_sign_in_wait_is_not_asked_for_an_account(self):
+        _, page = self.player(ready=False, loaded=True, probe=(503, 503))
+        for phase in ("waiting", "checking"):
+            self.companion.setup.phase = phase
+            self.assertEqual((await self.post("/session"))[0], 409)
+            self.assertEqual(self.companion.setup.phase, phase)
+        self.assertEqual((page.expressions, page.probes), ([], 0))
+
+    async def test_a_browser_slower_than_its_first_load_is_kept(self):
+        # Firefox did not report the page complete in time; the page goes on
+        # loading, and closing Firefox would only start it over.
+        browser = Browser(Path(self.temp.name) / "profile", "fixture", headless=True)
+        async def command(method, params):
+            if method == "browsingContext.navigate":
+                raise asyncio.TimeoutError()
+            return {"contexts": [{"context": "page"}]}
+        browser.command = command
+        with patch("driver.asyncio.create_subprocess_exec", AsyncMock(return_value=live_process())), \
+                patch("driver.connect", AsyncMock(return_value=SimpleNamespace(state=State.OPEN))), \
+                patch("driver.launch_command", return_value=["firefox"]):
+            await browser.start(None)
+        self.assertEqual(browser.context, "page")
+
+
 if __name__ == "__main__":
     unittest.main()
