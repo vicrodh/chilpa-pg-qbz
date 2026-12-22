@@ -32,6 +32,7 @@ enum Refusal {
   SignIn(String),
   Outage(u16),
   Starting,
+  Unconfirmed,
 }
 
 impl Refusal {
@@ -40,17 +41,19 @@ impl Refusal {
       Self::SignIn(message) => ApiError::AuthenticationError(message),
       Self::Outage(status) => ApiError::ServerError(status),
       Self::Starting => ApiError::SessionPending,
+      Self::Unconfirmed => ApiError::SessionUnconfirmed,
     }
   }
 }
 
 impl Verdict {
   /// How long it stands before a rejected read may ask for another: a verdict
-  /// about the session for a minute, a browser still starting for moments.
+  /// about the session for a minute, a passing failure for less, a browser
+  /// still starting for moments.
   fn stands(&self) -> Duration {
     Duration::from_secs(match self.refusal {
       Some(Refusal::Starting) => 5,
-      Some(Refusal::Outage(_)) => 15,
+      Some(Refusal::Outage(_) | Refusal::Unconfirmed) => 15,
       Some(Refusal::SignIn(_)) | None => 60,
     })
   }
@@ -208,7 +211,7 @@ impl QobuzClient {
       ApiError::ServerError(status) => Refusal::Outage(status),
       ApiError::SessionPending => Refusal::Starting,
       ApiError::AuthenticationError(message) => Refusal::SignIn(message),
-      _ => Refusal::SignIn(REJECTED.into()),
+      _ => Refusal::Unconfirmed,
     });
     let token = self.auth_token().await.unwrap_or(rejected);
     *last = Some(Verdict { at: Instant::now(), token, refusal: refusal.clone() });

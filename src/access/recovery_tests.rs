@@ -2,6 +2,7 @@
 //! the plugin sees them through a scripted helper on the loopback.
 use super::*;
 use crate::runtime::Runtime;
+use qobuz_api::ApiError;
 use std::sync::{Arc, Mutex as Held};
 use tokio::{
   io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -11,13 +12,15 @@ use tokio::{
 type Script = dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync;
 
 /// Answers each call with what the script says; "hold" is a pause in ms.
-struct Helper {
-  endpoint: Value,
+pub(crate) struct Helper {
+  pub(crate) endpoint: Value,
   heard: Arc<Held<Vec<(String, Value)>>>,
   worker: tokio::task::JoinHandle<()>,
 }
 impl Helper {
-  async fn new(script: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static) -> Self {
+  pub(crate) async fn new(
+    script: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
+  ) -> Self {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint =
@@ -61,7 +64,7 @@ impl Helper {
     });
     Self { endpoint, heard, worker }
   }
-  fn asked(&self, path: &str) -> Vec<Value> {
+  pub(crate) fn asked(&self, path: &str) -> Vec<Value> {
     let heard = self.heard.lock().unwrap();
     heard.iter().filter(|(called, _)| called == path).map(|(_, body)| body.clone()).collect()
   }
@@ -77,17 +80,17 @@ impl Drop for Helper {
   }
 }
 
-fn account(token: &str, user: u64) -> (u16, Value) {
+pub(crate) fn account(token: &str, user: u64) -> (u16, Value) {
   (
     200,
     json!({"app_id":"123456789","session":{"user_auth_token":token,"user_id":user,"email":"",
     "display_name":"Fixture","subscription_label":"","entitlements":{},"country_code":null,"language_code":null}}),
   )
 }
-fn setup(phase: &str, recoverable: bool) -> (u16, Value) {
+pub(crate) fn setup(phase: &str, recoverable: bool) -> (u16, Value) {
   (200, json!({"phase":phase,"recoverable":recoverable,"found":[],"mode":"native","snap":false}))
 }
-fn starting() -> (u16, Value) {
+pub(crate) fn starting() -> (u16, Value) {
   (503, json!({"code":"starting","error":"x","hold":20}))
 }
 fn lapsed() -> (u16, Value) {
@@ -283,6 +286,79 @@ async fn a_renewal_that_finds_the_browser_starting_or_qobuz_down_says_so() {
     access.load(&api).await.unwrap();
     let error = access.renew_session(&api, "old").await.unwrap_err().to_string();
     assert!(error.contains(expected), "{error}");
+  }
+}
+
+#[tokio::test]
+async fn a_renewal_that_fails_in_passing_does_not_ask_for_a_sign_in() {
+  let unconfirmed = (503, json!({"code":"unconfirmed","error":"x"}));
+  for reply in [unconfirmed, (409, json!({"error":"x"})), (500, json!({})), (200, json!({}))] {
+    let helper = Helper::new(move |path, body| match path {
+      "session" if body["refresh"] == true => reply.clone(),
+      "session" => account("old", 42),
+      _ => setup("ready", false),
+    })
+    .await;
+    let access = helper.access();
+    let api = QobuzClient::new().unwrap();
+    access.load(&api).await.unwrap();
+    let error = access.renew_session(&api, "old").await.unwrap_err();
+    assert!(matches!(error, ApiError::SessionUnconfirmed), "{error}");
+    // The session stays: the next renewal may find it good.
+    assert!(api.is_logged_in().await);
+    helper.worker.abort();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let error = access.renew_session(&api, "old").await.unwrap_err();
+    assert!(matches!(error, ApiError::SessionUnconfirmed), "gone: {error}");
+  }
+  let fault = crate::runtime::RpcFault::from(ApiError::SessionUnconfirmed);
+  assert_eq!((fault.code, fault.data), (-32000, Some(json!({"retry_after_ms":15000}))));
+}
+
+#[tokio::test]
+async fn a_check_that_cannot_tell_is_retryable_and_not_a_sign_in() {
+  let helper = Helper::new(|path, _| match path {
+    "session" => (503, json!({"code":"unconfirmed","error":"x"})),
+    _ => setup("ready", false),
+  })
+  .await;
+  let access = helper.access();
+  let api = QobuzClient::new().unwrap();
+  let error = access.await_account(&api, Duration::from_secs(5)).await.unwrap_err();
+  assert_eq!(error, AccessError::Unconfirmed);
+  for spanish in [false, true] {
+    let fault = error.clone().into_fault(-32001, spanish);
+    assert_eq!((fault.code, fault.data.is_some()), (-32000, true));
+  }
+  // Asked once: only a browser still starting is waited for.
+  assert_eq!(helper.asked("session").len(), 1);
+}
+
+/// Changing the account on purpose is let in at once; only one that Firefox
+/// changed by itself has to wait.
+#[tokio::test]
+async fn an_account_changed_through_the_settings_is_let_in() {
+  for action in ["select", "login", "detect", "change", "sign_out", "logout"] {
+    let user = Arc::new(Held::new(42));
+    let current = user.clone();
+    let helper = Helper::new(move |path, _| match path {
+      "session" => account("t", *current.lock().unwrap()),
+      _ => setup("ready", false),
+    })
+    .await;
+    let access = helper.access();
+    let api = QobuzClient::new().unwrap();
+    access.load(&api).await.unwrap();
+    let form = access.form(&api, "en").await;
+    *user.lock().unwrap() = 43;
+    if action == "logout" {
+      access.sign_out(&api).await.unwrap();
+    } else {
+      access.apply(&api, "en", json!({"action":action,"revision":form["revision"]})).await;
+    }
+    assert!(!access.account_changed(), "{action}");
+    access.refresh(&api).await.unwrap_or_else(|error| panic!("{action}: {error:?}"));
+    assert_eq!(api.session().await.unwrap().user_id, 43, "{action}");
   }
 }
 

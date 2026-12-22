@@ -63,7 +63,9 @@ impl AccessController {
       let outcome = match waited.as_ref() {
         Some((at, outcome)) if asked < *at => outcome.clone(),
         _ => {
-          let outcome = self.ask_account(deadline).await;
+          // The setup may take its time to answer too, on a cold system.
+          let asking = tokio::time::timeout_at(deadline.into(), self.ask_account(deadline));
+          let outcome = asking.await.unwrap_or(Err(AccessError::Starting));
           *waited = Some((Instant::now(), outcome.clone()));
           outcome
         }
@@ -132,20 +134,22 @@ impl AccessController {
   /// Qobuz rejected this token: reads the account again, past the helper's
   /// cache. Not while the user signs in, nor after signing out.
   pub async fn renew_session(&self, api: &QobuzClient, rejected: &str) -> Result<(), ApiError> {
-    let renewed = async {
-      let signed_out = "Sign in with Firefox in the Qobuz plugin settings.";
-      let connection = self.connection().await?.ok_or(signed_out)?;
-      if !answers(&self.request(&connection, "setup", json!({})).await?) {
-        return Err(signed_out.into());
-      }
-      let (_, session) = self.browser_account(&connection, CALL_WAIT, true).await?;
-      self.take_over(api, rejected, session).await
-    };
-    renewed.await.map_err(|error| match error {
+    let sign_in = |error: AccessError| ApiError::AuthenticationError(error.to_notice(false));
+    // Only what the helper says of the session is about it. No answer, or one
+    // that says nothing of it, may be another in a moment.
+    let failed = |error| match error {
       AccessError::Starting => ApiError::SessionPending,
       AccessError::QobuzOutage(status) => ApiError::ServerError(status),
-      AccessError::Message(message) => ApiError::AuthenticationError(message),
-    })
+      AccessError::Expired => sign_in(AccessError::Expired),
+      AccessError::Unconfirmed | AccessError::Message(_) => ApiError::SessionUnconfirmed,
+    };
+    let signed_out = || sign_in("Sign in with Firefox in the Qobuz plugin settings.".into());
+    let connection = self.connection().await.map_err(sign_in)?.ok_or_else(signed_out)?;
+    if !answers(&self.request(&connection, "setup", json!({})).await.map_err(failed)?) {
+      return Err(signed_out());
+    }
+    let (_, session) = self.browser_account(&connection, CALL_WAIT, true).await.map_err(failed)?;
+    self.take_over(api, rejected, session).await.map_err(sign_in)
   }
 }
 

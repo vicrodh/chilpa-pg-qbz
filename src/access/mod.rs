@@ -25,6 +25,10 @@ pub enum AccessError {
   /// Firefox or its page has not finished loading: nothing is known about the
   /// session, and the same question may be answered moments later.
   Starting,
+  /// The account could not be checked, for a reason that is not the session.
+  Unconfirmed,
+  /// The player is there and has no account: the user has to sign in.
+  Expired,
   QobuzOutage(u16),
   Message(String),
 }
@@ -34,6 +38,8 @@ impl AccessError {
     match self {
       Self::Starting => RpcFault::busy(self.to_notice(spanish), Some(3)),
       Self::QobuzOutage(status) => RpcFault::service_outage(status, spanish),
+      Self::Unconfirmed => RpcFault::busy(self.to_notice(spanish), Some(15)),
+      Self::Expired => RpcFault::new(default_code, self.to_notice(spanish)),
       Self::Message(message) => RpcFault::new(default_code, message),
     }
   }
@@ -44,6 +50,13 @@ impl AccessError {
         "Firefox todav\u{ed}a se est\u{e1} iniciando. Vuelve a intentarlo en un momento.".into()
       }
       Self::Starting => "Firefox is still starting. Try again in a moment.".into(),
+      Self::Unconfirmed if spanish => {
+        "No se pudo comprobar la cuenta de Qobuz en este momento. Vuelve a intentarlo en un momento.".into()
+      }
+      Self::Unconfirmed => {
+        "The Qobuz account could not be checked just now. Try again in a moment.".into()
+      }
+      Self::Expired => "The Firefox session expired. Sign in again in the Qobuz settings.".into(),
       Self::QobuzOutage(status) => qobuz_outage_message(*status, spanish),
       Self::Message(message) => message.clone(),
     }
@@ -310,6 +323,6 @@ impl AccessController {
   }
 }
 #[cfg(test)]
-mod recovery_tests;
+pub(crate) mod recovery_tests;
 #[cfg(test)]
 mod tests;

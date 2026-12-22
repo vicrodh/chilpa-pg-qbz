@@ -52,6 +52,11 @@ pub enum ApiError {
   #[error("Firefox is still starting. Try again in a moment.")]
   SessionPending,
 
+  /// The service rejected the session and reading the account again failed for
+  /// a reason that is not the session: nothing is known about it.
+  #[error("The Qobuz account could not be checked just now. Try again in a moment.")]
+  SessionUnconfirmed,
+
   #[error("Offline mode is active - Qobuz services are disabled")]
   OfflineMode,
 

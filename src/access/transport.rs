@@ -59,7 +59,10 @@ impl AccessController {
         return Err(AccessError::Starting);
       }
       if value["code"] == "session_expired" {
-        return Err("The Firefox session expired. Sign in again in the Qobuz settings.".into());
+        return Err(AccessError::Expired);
+      }
+      if value["code"] == "unconfirmed" {
+        return Err(AccessError::Unconfirmed);
       }
       if value["code"] == "qobuz_outage" {
         let outage = value["status"]

@@ -78,6 +78,7 @@ impl From<ApiError> for RpcFault {
         Self::service_outage(status, false)
       }
       ApiError::SessionPending => Self::busy(message, Some(3)),
+      ApiError::SessionUnconfirmed => Self::busy(message, Some(15)),
       ApiError::OfflineMode => Self { code: -32000, message, data: Some(json!({"terminal":true})) },
       _ => Self::new(-32000, message),
     }

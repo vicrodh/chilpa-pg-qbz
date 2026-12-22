@@ -86,6 +86,7 @@ fn session(token: &str) -> UserSession {
 /// Gives the account the `next` token, or fails, after a pause.
 struct Renewal {
   next: Option<&'static str>,
+  failure: fn() -> ApiError,
   asked: AtomicUsize,
 }
 impl SessionRenewal for Renewal {
@@ -99,18 +100,26 @@ impl SessionRenewal for Renewal {
       tokio::time::sleep(Duration::from_millis(50)).await;
       match self.next {
         Some(next) if api.replace_session(&rejected, session(next)).await => Ok(()),
-        _ => Err(ApiError::AuthenticationError("renewal failed".into())),
+        _ => Err((self.failure)()),
       }
     })
   }
 }
 
 async fn client(service: &Service, next: Option<&'static str>) -> (QobuzClient, Arc<Renewal>) {
+  failing(service, next, || ApiError::AuthenticationError("renewal failed".into())).await
+}
+
+async fn failing(
+  service: &Service,
+  next: Option<&'static str>,
+  failure: fn() -> ApiError,
+) -> (QobuzClient, Arc<Renewal>) {
   let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
   let mut api = QobuzClient::new().unwrap();
   api.origin = Some(service.origin.clone());
   api.configure_browser("123".into(), session("old")).await.unwrap();
-  let renewal = Arc::new(Renewal { next, asked: AtomicUsize::new(0) });
+  let renewal = Arc::new(Renewal { next, failure, asked: AtomicUsize::new(0) });
   api.renew_with(renewal.clone());
   (api, renewal)
 }
@@ -171,6 +180,31 @@ async fn a_token_that_stays_rejected_does_not_loop() {
     api.verdict.lock().await.as_mut().unwrap().at -= Duration::from_secs(61);
     assert!(api.search_tracks("x", 5, 0, None).await.is_err());
     assert_eq!(renewal.asked.load(Ordering::SeqCst), 2, "{next}");
+  }
+}
+
+#[tokio::test]
+async fn a_failed_renewal_stands_as_long_as_what_it_found() {
+  let cases: [(fn() -> ApiError, u64, &str); 5] = [
+    (|| ApiError::AuthenticationError("expired".into()), 60, "expired"),
+    (|| ApiError::ServerError(503), 15, "503"),
+    (|| ApiError::SessionPending, 5, "still starting"),
+    // The helper did not answer, or could not tell: no reason to sign in.
+    (|| ApiError::SessionUnconfirmed, 15, "could not be checked"),
+    (|| ApiError::ApiResponse("odd".into()), 15, "could not be checked"),
+  ];
+  for (failure, seconds, says) in cases {
+    let service = expired().await;
+    let (api, renewal) = failing(&service, None, failure).await;
+    for (aged, asked) in [(0, 1), (0, 1), (seconds - 1, 1), (2, 2)] {
+      if let Some(verdict) = api.verdict.lock().await.as_mut() {
+        verdict.at -= Duration::from_secs(aged);
+      }
+      let text = api.search_tracks("x", 5, 0, None).await.unwrap_err().to_string();
+      assert!(text.contains(says), "{text}");
+      assert_eq!(text.to_lowercase().contains("sign in"), false, "{text}");
+      assert_eq!(renewal.asked.load(Ordering::SeqCst), asked, "{says} after {aged} s");
+    }
   }
 }
 
