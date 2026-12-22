@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from companion import CAPTURE_ATTEMPTS, Companion, Job, run as companion_run
-from driver import Browser, BrowserQobuzOutage, BrowserSessionExpired
+from driver import Browser, BrowserNotReady, BrowserQobuzOutage, BrowserSessionExpired
 from bidi_fixture import ClosedSocket, live_process
 from setup import Setup
 from test_setup import Page
@@ -1195,7 +1195,7 @@ class SignInTests(unittest.IsolatedAsyncioTestCase):
                 self.companion.jobs = {("42", 27): job}
                 with patch("driver.asyncio", QuickPolls()):
                     if preparing:
-                        with self.assertRaises(BrowserSessionExpired):
+                        with self.assertRaises(BrowserNotReady):
                             await self.companion.account(refresh=True)
                     else:
                         self.assertEqual(await self.companion.account(refresh=True), {"id": 7})

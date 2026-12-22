@@ -29,10 +29,19 @@ PROBE = (
 )
 # One answer serves every failure for this long.
 PROBE_SECONDS = 30
-# The probe's own bound, past the 2 s of its requests. A failed /session
-# answers after 6 s of polling and this: 8.5 s, inside the host's 10 s
-# (src/access/transport.rs). A Qobuz slower than 2 s answers 0: no claim.
+# The probe's own bound, past the 2 s of its requests. An expired session is
+# judged after 12 s of polling and this: 14.5 s, inside the 17 s one call waits
+# (companion.ACCOUNT_WAIT). A Qobuz slower than 2 s answers 0: no claim.
 PROBE_WAIT = 2.5
+# Looks at the player's page, a tenth of a second apart. They ask only the page.
+# A healthy player is ready within the first few.
+READY_POLLS = 60
+# A player that loaded gets this many more to show its account before its
+# session counts as expired: it finds its store before it restores the session.
+SETTLE_POLLS = 60
+# A page still loading gets this many more before it is loaded again, which on
+# a slow machine would only start the wait over.
+LOAD_POLLS = 40
 
 
 class BrowserQobuzOutage(RuntimeError):
@@ -52,6 +61,11 @@ class BrowserDisconnected(RuntimeError):
 
 class BrowserSessionExpired(RuntimeError):
     """The official web player returned to sign-in after a browser restart."""
+
+
+class BrowserNotReady(RuntimeError):
+    """The player has not loaded yet. It says nothing about the session: the
+    same question may be answered a moment later."""
 
 
 class BrowserPageOperationError(RuntimeError):
@@ -181,7 +195,7 @@ class Browser:
                 break
             except OSError:
                 if asyncio.get_running_loop().time() >= deadline:
-                    raise RuntimeError("Firefox startup timed out")
+                    raise BrowserNotReady("Firefox startup timed out")
                 await asyncio.sleep(0.1)
         await self.command("session.new", {"capabilities": {}})
         tree = await self.command("browsingContext.getTree", {})
@@ -232,12 +246,30 @@ class Browser:
         )
         await self.wait_ready()
 
-    async def wait_ready(self, *, probe=True):
-        for _ in range(60):
+    async def becomes_ready(self, polls):
+        for _ in range(polls):
             if await self.evaluate("!!window.__relay?.ready()"):
-                return
+                return True
             await asyncio.sleep(0.1)
-        if await self.evaluate("!!window.__zbq?.ready() && !window.__relay?.ready()"):
+        return False
+
+    async def judge(self):
+        """What a page that is not ready shows: "loading", or, for a player
+        that loaded, "ready" or "expired" once it had its time to settle."""
+        loaded = "!!window.__zbq?.ready() && !window.__relay?.ready()"
+        if not await self.evaluate(loaded):
+            return "loading"
+        if await self.becomes_ready(SETTLE_POLLS):
+            return "ready"
+        return "expired" if await self.evaluate(loaded) else "loading"
+
+    async def wait_ready(self, *, probe=True):
+        if await self.becomes_ready(READY_POLLS):
+            return
+        state = await self.judge()
+        if state == "ready":
+            return
+        if state == "expired":
             # Final for a preparation, which does not retry an expired session:
             # Qobuz down is asked here, or never.
             expired = BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
@@ -245,7 +277,7 @@ class Browser:
                 await self.blame(expired)
             raise expired
         # A preparation retries this and asks Qobuz after its last attempt.
-        raise RuntimeError("Firefox player did not become ready")
+        raise BrowserNotReady("Firefox player did not become ready")
 
     async def account(self, *, probe=True, may_reload=lambda: True):
         """The signed-in account. `probe=False` where no session is the
@@ -253,11 +285,7 @@ class Browser:
         nothing of Qobuz and reloads nothing, as before the probe existed.
         `may_reload` says, right before a reload, whether nothing else holds
         the page."""
-        for _ in range(60):
-            if await self.evaluate("!!window.__relay?.ready()"):
-                break
-            await asyncio.sleep(0.1)
-        else:
+        if not await self.becomes_ready(READY_POLLS):
             if not probe:
                 raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
             await self.unready_account(may_reload)
@@ -273,11 +301,18 @@ class Browser:
             await self.blame(error)
 
     async def unready_account(self, may_reload):
-        """account() found no ready player. Without a window, a page that did
-        not load while Qobuz serves the player now is loaded once more and
-        judged again; the sign-in window is never reloaded. A player still not
-        ready is an expired session, unless Qobuz is down."""
-        if self.headless and not await self.evaluate("!!window.__zbq?.ready()"):
+        """account() found no ready player: returns once it is, or says why
+        not. A player that loaded and stays without an account is an expired
+        session; one that did not load says nothing about it. Without a window,
+        a page that did not load while Qobuz serves the player now is loaded
+        once more; the sign-in window is never reloaded. Qobuz down explains
+        either."""
+        state = await self.judge()
+        if state == "loading":
+            if await self.becomes_ready(LOAD_POLLS):
+                return
+            state = await self.judge()
+        if state == "loading" and self.headless:
             answers = await self.probe()
             asked = self.probed[0]
             # One reload per answer of Qobuz: the failures that share an answer
@@ -287,22 +322,25 @@ class Browser:
                 # may have loaded meanwhile, and leave a page one holds alone.
                 if await self.evaluate("!!window.__relay?.ready()"):
                     return
-                if await self.evaluate("!!window.__zbq?.ready()") or not may_reload():
-                    await self.blame(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
-                self.reloaded = asked
-                await self.command(
-                    "browsingContext.navigate",
-                    {
-                        "context": self.context,
-                        "url": "https://play.qobuz.com/",
-                        "wait": "complete",
-                    },
-                )
-                for _ in range(60):
-                    if await self.evaluate("!!window.__relay?.ready()"):
+                state = await self.judge()
+                if state == "loading" and may_reload():
+                    self.reloaded = asked
+                    await self.command(
+                        "browsingContext.navigate",
+                        {
+                            "context": self.context,
+                            "url": "https://play.qobuz.com/",
+                            "wait": "complete",
+                        },
+                    )
+                    if await self.becomes_ready(READY_POLLS + LOAD_POLLS):
                         return
-                    await asyncio.sleep(0.1)
-        await self.blame(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
+                    state = await self.judge()
+        if state == "ready":
+            return
+        if state == "expired":
+            await self.blame(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
+        await self.blame(BrowserNotReady("Firefox player did not become ready"))
 
     async def probe(self):
         """Qobuz's answers to PROBE, [API, player], 0 for none. Asked at most

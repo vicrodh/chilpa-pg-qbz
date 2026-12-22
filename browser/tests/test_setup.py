@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from setup import Setup
 import driver
-from driver import Browser, BrowserPageOperationError, BrowserQobuzOutage, BrowserSessionExpired
+from driver import Browser, BrowserNotReady, BrowserPageOperationError, BrowserQobuzOutage, BrowserSessionExpired
 from bidi_fixture import ClosedSocket, live_process
 from websockets.protocol import State
 
@@ -544,10 +544,10 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                         await getattr(browser, operation)()
                 self.assertEqual(caught.exception.status, 503)
 
-    async def test_an_unloaded_page_while_qobuz_answers_keeps_the_earlier_answer(self):
+    async def test_an_unloaded_page_while_qobuz_answers_is_not_ready_rather_than_expired(self):
         browser, _ = self.browser(ready=False, loaded=False, probe=(401, 200))
         with patch("driver.asyncio.sleep", new=AsyncMock()):
-            with self.assertRaises(BrowserSessionExpired):
+            with self.assertRaises(BrowserNotReady):
                 await browser.account()
             with self.assertRaises(RuntimeError) as caught:
                 await browser.wait_ready()
@@ -584,7 +584,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             asked, answers = browser.probed
             browser.probed = (asked - driver.PROBE_SECONDS - 1, answers)
             page.probe = (401, 200)
-            with self.assertRaises(BrowserSessionExpired):
+            with self.assertRaises(BrowserNotReady):
                 await browser.account()
         self.assertEqual(page.probes, 2)
 
@@ -603,7 +603,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(probe=name):
                 browser, page = self.browser(ready=False, loaded=False, probe=probe)
                 with patch("driver.asyncio.sleep", new=AsyncMock()), patch("driver.PROBE_WAIT", 0.05, create=True):
-                    with self.assertRaises(BrowserSessionExpired):
+                    with self.assertRaises(BrowserNotReady):
                         await asyncio.wait_for(browser.account(), 5)
                 self.assertEqual(page.navigations, 0)
 
@@ -613,14 +613,14 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200))
         with patch("driver.asyncio.sleep", new=AsyncMock()):
             for _ in range(4):
-                with self.assertRaises(BrowserSessionExpired):
+                with self.assertRaises(BrowserNotReady):
                     await browser.account()
             self.assertEqual((page.probes, page.navigations), (1, 1))
             # A fresh answer, thirty seconds later, allows one more.
             asked, answers = browser.probed
             browser.probed = (asked - driver.PROBE_SECONDS - 1, answers)
             for _ in range(2):
-                with self.assertRaises(BrowserSessionExpired):
+                with self.assertRaises(BrowserNotReady):
                     await browser.account()
         self.assertEqual((page.probes, page.navigations), (2, 2))
 
@@ -646,7 +646,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_page_a_preparation_holds_is_not_reloaded(self):
         browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200), reloaded=(True, True))
         with patch("driver.asyncio.sleep", new=AsyncMock()):
-            with self.assertRaises(BrowserSessionExpired):
+            with self.assertRaises(BrowserNotReady):
                 await browser.account(may_reload=lambda: False)
         self.assertEqual(page.navigations, 0)
 
@@ -659,7 +659,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         # Once only, then the earlier answer.
         browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200))
         with patch("driver.asyncio.sleep", new=AsyncMock()):
-            with self.assertRaises(BrowserSessionExpired):
+            with self.assertRaises(BrowserNotReady):
                 await browser.account()
         self.assertEqual(page.navigations, 1)
 
@@ -680,10 +680,10 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                         await browser.account()
                 self.assertEqual(page.navigations, 0)
 
-    async def test_a_failed_session_check_answers_inside_the_hosts_ten_seconds(self):
-        # A warm player whose session expired, while the API hangs: the host
-        # gives /session 10 s (src/access/transport.rs), so the polling and
-        # the probe must answer inside it, with room for the rest.
+    async def test_an_expired_session_is_judged_inside_one_call(self):
+        # A warm player whose session expired, while the API hangs: the polling,
+        # the settling time and the probe fit what one /session waits for the
+        # account (companion.ACCOUNT_WAIT), so the call says it expired.
         class Clock:
             """The driver's asyncio, adding up its pauses instead of taking them."""
             slept = 0
@@ -702,7 +702,48 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
                 await browser.account()
         took = Clock.slept + time.monotonic() - started
         self.assertEqual(page.probes, 1)
-        self.assertLessEqual(took, 9, "6 s of polling and the probe leave no room under 10 s")
+        self.assertLessEqual(took, 16)
+
+    def slow(self, browser, page, *, loaded_at=None, ready_at=None):
+        """The driver's pauses, counted: the player loads and its session
+        appears after that many of them."""
+        self.pauses = 0
+        async def sleep(_, result=None):
+            self.pauses += 1
+            if loaded_at is not None and self.pauses >= loaded_at:
+                page.loaded = True
+            if ready_at is not None and self.pauses >= ready_at:
+                page.ready = page.loaded = True
+        return patch("driver.asyncio.sleep", new=sleep)
+
+    async def test_a_player_that_loads_late_is_waited_for(self):
+        # Past the first six seconds: neither expired nor loaded again, and
+        # Qobuz is asked nothing.
+        for operation, loaded_at, ready_at in (("account", None, 90), ("account", 55, 100), ("wait_ready", 55, 100)):
+            with self.subTest(operation=operation, loaded_at=loaded_at, ready_at=ready_at):
+                browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200))
+                with self.slow(browser, page, loaded_at=loaded_at, ready_at=ready_at):
+                    await getattr(browser, operation)()
+                self.assertEqual((page.probes, page.navigations), (0, 0))
+
+    async def test_a_loaded_player_gets_time_to_show_its_account(self):
+        # Expired needs the player loaded and without an account all through
+        # the settling time, counted from when it was first seen loaded.
+        for operation in ("account", "wait_ready"):
+            with self.subTest(operation=operation):
+                browser, page = self.browser(headless=True, ready=False, loaded=True, probe=(401, 200))
+                with self.slow(browser, page):
+                    with self.assertRaises(BrowserSessionExpired):
+                        await getattr(browser, operation)()
+                self.assertEqual(self.pauses, driver.READY_POLLS + driver.SETTLE_POLLS)
+                self.assertEqual(page.navigations, 0)
+
+    async def test_a_page_reloaded_and_still_loading_is_not_expired(self):
+        browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200))
+        with self.slow(browser, page):
+            with self.assertRaises(BrowserNotReady):
+                await browser.account()
+        self.assertEqual((page.probes, page.navigations), (1, 1))
 
     @unittest.skipUnless(shutil.which("node"), "runs the probe's own script with Node")
     def test_the_probe_gives_up_on_a_hanging_qobuz_within_its_bound(self):
