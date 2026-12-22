@@ -238,12 +238,17 @@ class Browser:
             await self.blame(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
         await self.blame(RuntimeError("Firefox player did not become ready"))
 
-    async def account(self):
+    async def account(self, *, probe=True):
+        """The signed-in account. `probe=False` where no session is the
+        ordinary state, as while the user signs in: a failure then asks
+        nothing of Qobuz and reloads nothing, as before the probe existed."""
         for _ in range(60):
             if await self.evaluate("!!window.__relay?.ready()"):
                 break
             await asyncio.sleep(0.1)
         else:
+            if not probe:
+                raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
             await self.unready_account()
         try:
             return json.loads(
@@ -252,6 +257,8 @@ class Browser:
                 )
             )
         except BrowserPageOperationError as error:
+            if not probe:
+                raise
             await self.blame(error)
 
     async def unready_account(self):

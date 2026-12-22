@@ -13,10 +13,12 @@ from unittest.mock import patch, AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiohttp import ClientSession, web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from companion import CAPTURE_ATTEMPTS, Companion, Job
 from driver import Browser, BrowserQobuzOutage, BrowserSessionExpired
 from bidi_fixture import ClosedSocket, live_process
+from setup import Setup
+from test_setup import Page
 import driver
 from websockets.protocol import State
 
@@ -1024,6 +1026,109 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         await self.stop("new")
         await asyncio.gather(job.task, return_exceptions=True)
         self.assertTrue(cleanup.is_set(), "a second cancel cut the first one's cleanup short")
+
+
+class SignInTests(unittest.IsolatedAsyncioTestCase):
+    """While the user signs in, a player without a session is the ordinary
+    state, not a failure: nothing asks Qobuz whether it is down."""
+
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        args = SimpleNamespace(data=root / "data", cache=root / "cache", port=0, mode="native",
+                               firefox="", ffmpeg="/usr/bin/ffmpeg", profile=None, managed=True)
+        self.companion = Companion(args)
+        self.companion.setup = Setup(self.companion)
+        self.accounts = 0
+
+    async def asyncTearDown(self):
+        await self.companion.setup.cancel()
+        self.companion.browser = None
+        await self.companion.close()
+        self.temp.cleanup()
+
+    def window(self, signed_in_after=None, **page):
+        """The sign-in window: a visible browser whose player loaded without a
+        session. The user signs in after `signed_in_after` account checks."""
+        browser = Browser(Path(self.temp.name), "fixture", headless=False)
+        browser.context = "page"
+        browser.process = live_process()
+        browser.ws = SimpleNamespace(state=State.OPEN, close=AsyncMock())
+        browser.close = AsyncMock()
+        browser.remember_session = AsyncMock()
+        page = Page(browser, ready=False, loaded=True, **page)
+        account = browser.account
+        async def counted(**options):
+            self.accounts += 1
+            if self.accounts == signed_in_after:
+                page.ready = True
+            return await account(**options)
+        browser.account = counted
+        async def start(visible=False):
+            self.companion.browser = browser
+        self.companion.start_browser = AsyncMock(side_effect=start)
+        return browser, page
+
+    def minutes(self):
+        """The driver's clock, at 7.5 s per account check: 6 s of polling and
+        the loop's pause of 1.5 s."""
+        return patch("driver.time", SimpleNamespace(monotonic=lambda: self.accounts * 7.5))
+
+    async def test_the_sign_in_wait_never_asks_qobuz(self):
+        # Ten minutes of typing: 80 checks find no session, the 81st finds one.
+        _, page = self.window(signed_in_after=81, probe=(503, 503))
+        with patch("driver.asyncio", QuickPolls()), patch("setup.asyncio.sleep", new=AsyncMock()), self.minutes():
+            await self.companion.setup.action({"action": "login"})
+            await asyncio.wait_for(self.companion.setup.task, 30)
+        self.assertEqual(self.companion.setup.phase, "verify")
+        # The 80 failures, the signed-in check and the cold verification.
+        self.assertEqual(self.accounts, 82)
+        self.assertEqual(page.probes, 0)
+        self.assertEqual(page.navigations, 0)
+
+    async def test_a_sign_in_that_runs_out_of_time_asks_qobuz_once(self):
+        real_timeout = asyncio.timeout
+        for probe, code, status in (((503, 200), "qobuz_outage", 503), ((401, 200), "", 0)):
+            with self.subTest(probe=probe):
+                self.accounts = 0
+                _, page = self.window(probe=probe)
+                with patch("driver.asyncio", QuickPolls()), patch("setup.asyncio.sleep", new=AsyncMock()), \
+                        patch("setup.asyncio.timeout", lambda _: real_timeout(0.3)), self.minutes():
+                    await self.companion.setup.action({"action": "login"})
+                    await asyncio.wait_for(self.companion.setup.task, 30)
+                snapshot = self.companion.setup.snapshot()
+                self.assertGreater(self.accounts, 1)
+                self.assertEqual(page.probes, 1)
+                self.assertEqual((snapshot["phase"], snapshot["problem_code"], snapshot["problem_status"]),
+                                 ("login", code, status))
+                if not code:
+                    self.assertEqual(snapshot["problem"], "Sign-in did not complete. Try again in Firefox.")
+
+    async def test_a_sign_in_whose_window_was_closed_does_not_ask_qobuz(self):
+        browser, page = self.window(probe=(503, 503))
+        account = browser.account
+        async def closing(**options):
+            if self.accounts == 5:
+                browser.process.returncode = 0
+            return await account(**options)
+        browser.account = closing
+        with patch("driver.asyncio", QuickPolls()), patch("setup.asyncio.sleep", new=AsyncMock()), self.minutes():
+            await self.companion.setup.action({"action": "login"})
+            await asyncio.wait_for(self.companion.setup.task, 30)
+        self.assertEqual(self.companion.setup.problem_code, "")
+        self.assertEqual(self.companion.setup.problem, "Sign-in did not complete. Try again in Firefox.")
+        self.assertEqual(page.probes, 0)
+
+    async def test_continue_on_the_sign_in_page_never_asks_qobuz(self):
+        # The landing page beside the sign-in window, outside Chilpa.
+        browser, page = self.window(probe=(503, 503))
+        self.companion.browser = browser
+        request = make_mocked_request("POST", "/ui/" + self.companion.ui_key, match_info={"key": self.companion.ui_key})
+        with patch("driver.asyncio", QuickPolls()):
+            response = await self.companion.ui(request)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.accounts, 1)
+        self.assertEqual(page.probes, 0)
 
 
 if __name__ == "__main__":

@@ -158,9 +158,7 @@ class Setup:
 
     async def login(self):
         companion = self.companion
-        # The waiting loop tolerates an outage like any failure it retries; it is
-        # reported only if the loop ends without an account right after one.
-        outage = None
+        signed_in = False
         try:
             async with asyncio.timeout(600):
                 if companion.idle_task:
@@ -175,15 +173,13 @@ class Setup:
                     if companion.browser.process.returncode is not None or not companion.browser.connected:
                         raise RuntimeError("Firefox was closed before signing in")
                     try:
-                        await companion.account(refresh=True)
+                        # No session yet is what this loop waits through, not a
+                        # failure: it asks nothing of Qobuz while the user types.
+                        await companion.account(refresh=True, probe=False)
                         break
-                    except BrowserQobuzOutage as error:
-                        outage = error
-                        await asyncio.sleep(1.5)
                     except RuntimeError:
-                        outage = None
                         await asyncio.sleep(1.5)
-                outage = None
+                signed_in = True
                 await companion.browser.remember_session()
                 companion.last_error = ""
                 companion.last_error_code = ""
@@ -201,7 +197,13 @@ class Setup:
             raise
         except (RuntimeError, TimeoutError, OSError) as error:
             if not isinstance(error, BrowserQobuzOutage):
-                error = outage
+                error = None
+                if not signed_in:
+                    # The wait ended without an account: asked once, through
+                    # the window if it is still there, before saying why.
+                    status = await companion.outage()
+                    if status:
+                        error = BrowserQobuzOutage(status)
             self.phase = "login"
             if error:
                 self.problem = str(error)

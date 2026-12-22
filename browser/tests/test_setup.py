@@ -20,6 +20,8 @@ from driver import Browser, BrowserPageOperationError, BrowserQobuzOutage, Brows
 from bidi_fixture import ClosedSocket, live_process
 from websockets.protocol import State
 
+real_sleep = asyncio.sleep
+
 
 class SetupTests(unittest.IsolatedAsyncioTestCase):
     async def test_page_errors_never_retain_exception_text_or_stream_addresses(self):
@@ -42,7 +44,7 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         self.executable.chmod(0o700)
         self.companion = SimpleNamespace(directory=self.root, args=SimpleNamespace(mode="native", firefox="", ffmpeg="/usr/bin/ffmpeg"),
             browser=None, jobs={}, idle_task=None, browser_lock=asyncio.Lock(), start_browser=AsyncMock(),
-            account=AsyncMock(), session=None)
+            account=AsyncMock(), session=None, outage=AsyncMock(return_value=None))
         self.setup = Setup(self.companion)
 
     async def asyncTearDown(self):
@@ -375,59 +377,61 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.setup.phase, "login")
         self.assertTrue(self.setup.problem)
         self.assertEqual(browser.close.await_count, 2)
+        # Signed in already: the ending of the wait is not what failed.
+        self.companion.outage.assert_not_awaited()
 
-    def _sign_in_browser(self, failures):
-        """A visible browser whose account check fails with each of `failures`
-        in turn; the user closes Firefox after the last one if it fails."""
+    def _sign_in_browser(self):
+        """A visible browser on which the user never finishes signing in."""
         browser = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=True, close=AsyncMock(), remember_session=AsyncMock())
         async def start(**_):
             self.companion.browser = browser
         self.companion.start_browser.side_effect = start
-        remaining = list(failures)
-        async def account(**_):
-            if remaining:
-                failure = remaining.pop(0)
-                if failure is not None:
-                    if not remaining:
-                        browser.process.returncode = 0
-                    raise failure
-            return {"id": 1}
-        self.companion.account.side_effect = account
+        self.companion.account.side_effect = BrowserSessionExpired("Not signed in")
         return browser
 
-    async def test_a_passing_outage_during_sign_in_keeps_the_window_and_completes(self):
-        browser = self._sign_in_browser([BrowserQobuzOutage(503), None])
+    async def test_the_sign_in_wait_checks_the_account_without_asking_qobuz(self):
+        browser = self._sign_in_browser()
+        self.companion.account.side_effect = [BrowserSessionExpired("Not signed in")] * 3 + [None, None]
         with patch("setup.asyncio.sleep", new=AsyncMock()):
             await self.setup.action({"action": "login"})
             await self.setup.task
         self.assertEqual(self.setup.phase, "verify")
-        self.assertEqual(self.setup.problem_code, "")
+        calls = [call.kwargs for call in self.companion.account.await_args_list]
+        # The four checks of the wait, then the cold verification, which is a
+        # failure if it fails.
+        self.assertEqual(calls, [{"refresh": True, "probe": False}] * 4 + [{"refresh": True}])
+        self.companion.outage.assert_not_awaited()
         browser.remember_session.assert_awaited_once()
-        self.assertEqual(self.companion.account.await_count, 3)
 
     async def test_sign_in_reports_an_outage_when_it_ends_on_one(self):
-        browser = self._sign_in_browser([BrowserQobuzOutage(502), BrowserQobuzOutage(502)])
-        with patch("setup.asyncio.sleep", new=AsyncMock()):
+        browser = self._sign_in_browser()
+        self.companion.outage.return_value = 502
+        real_timeout = asyncio.timeout
+        with patch("setup.asyncio.sleep", new=lambda _: real_sleep(0)), \
+                patch("setup.asyncio.timeout", lambda _: real_timeout(0.05)):
             await self.setup.action({"action": "login"})
             await self.setup.task
         snapshot = self.setup.snapshot()
-        self.assertEqual(self.companion.account.await_count, 2)
         self.assertEqual(snapshot["phase"], "login")
         self.assertEqual(snapshot["problem_code"], "qobuz_outage")
         self.assertEqual(snapshot["problem_status"], 502)
         self.assertIn("502", snapshot["problem"])
+        self.companion.outage.assert_awaited_once()
         browser.remember_session.assert_not_awaited()
         browser.close.assert_awaited_once()
 
     async def test_sign_in_ending_on_another_failure_does_not_report_an_outage(self):
-        self._sign_in_browser([BrowserQobuzOutage(503), RuntimeError("Not signed in")])
-        with patch("setup.asyncio.sleep", new=AsyncMock()):
+        self._sign_in_browser()
+        real_timeout = asyncio.timeout
+        with patch("setup.asyncio.sleep", new=lambda _: real_sleep(0)), \
+                patch("setup.asyncio.timeout", lambda _: real_timeout(0.05)):
             await self.setup.action({"action": "login"})
             await self.setup.task
         self.assertEqual(self.setup.phase, "login")
         self.assertEqual(self.setup.problem, "Sign-in did not complete. Try again in Firefox.")
         self.assertEqual(self.setup.problem_code, "")
         self.assertEqual(self.setup.problem_status, 0)
+        self.companion.outage.assert_awaited_once()
 
 
 class Page:

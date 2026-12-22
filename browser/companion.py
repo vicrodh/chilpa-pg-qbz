@@ -212,11 +212,11 @@ class Companion:
                 self.browser = None
                 raise
 
-    async def account(self, refresh=False):
+    async def account(self, refresh=False, probe=True):
         if self.session and not refresh and time.monotonic() - self.session_at < 300:
             return self.session
         await self.start_browser()
-        self.session = await self.browser.account()
+        self.session = await self.browser.account(probe=probe)
         self.session_at = time.monotonic()
         return self.session
 
@@ -990,7 +990,8 @@ class Companion:
             if request.headers.get("Origin") not in (None, self.origin):
                 return web.Response(status=403)
             try:
-                await self.account(refresh=True)
+                # Pressed beside the sign-in window: no session yet is ordinary.
+                await self.account(refresh=True, probe=False)
                 self.last_error = ""
             except Exception:
                 self.last_error = (
