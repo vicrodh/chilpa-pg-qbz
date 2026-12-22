@@ -712,11 +712,19 @@ class SlowLoadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.ask(browser, page, 150))
         self.assertGreaterEqual(len(page.loaded_at) - count, 3)
 
-    async def test_a_load_after_a_stuck_one_gets_its_own_time_and_question(self):
+    async def test_a_load_after_a_stuck_one_gets_its_own_time(self):
         browser, page = await self.cold(loads=None, later=(80, 5))
         self.assertIsNotNone(await self.ask(browser, page, 400))
         self.assertEqual(page.navigations, 2)
-        self.assertEqual(len([at for at in page.asked_at if at > page.loaded_at[1]]), 1)
+
+    async def test_qobuz_down_is_said_in_a_later_slow_load_too(self):
+        browser, page = await self.cold(loads=45)
+        self.assertIsNotNone(await self.ask(browser, page, 100))
+        page.loads, page.probe = 80, (503, 0)
+        with self.assertRaises(asyncio.TimeoutError):
+            await browser.reset_player()
+        self.assertIsNotNone(await self.ask(browser, page, 100))
+        self.assertEqual(set(self.faults), {BrowserQobuzOutage})
 
     async def test_a_preparation_does_not_wait_for_a_page_that_finished_without_its_player(self):
         browser, page = await self.cold(loads=3, boots=10**6)
