@@ -185,9 +185,11 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         async def account(**_):
             return await browser.account()
         self.companion.account.side_effect = account
-        with patch("setup.asyncio.sleep", new=AsyncMock()):
+        # The pause yields, so a loop that never ends fails on the bound
+        # instead of hanging the suite.
+        with patch("setup.asyncio.sleep", new=lambda _: real_sleep(0)):
             await self.setup.action({"action": "login"})
-            await asyncio.gather(self.setup.task, return_exceptions=True)
+            await asyncio.wait_for(asyncio.gather(self.setup.task, return_exceptions=True), 10)
         self.assertEqual(self.setup.phase, "login")
         self.assertEqual(self.setup.problem, "Sign-in did not complete. Try again in Firefox.")
         self.assertEqual(self.setup.problem_code, "")
