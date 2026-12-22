@@ -350,7 +350,8 @@ class Companion:
             self.last_error_status = 0
 
     async def cancel_check(self):
-        if self.check and not self.check.done():
+        # Another may have started while the one before it was ending.
+        while self.check and not self.check.done():
             self.check.cancel()
             await asyncio.gather(self.check, return_exceptions=True)
         self.check = None
@@ -381,8 +382,12 @@ class Companion:
             if request.path == "/setup" and self.setup:
                 try:
                     if body.get("action") in ("login", "disconnect", "cancel", "detect", "select", "change"):
-                        await self.cancel_warm()
-                        await self.cancel_check()
+                        # Nothing may open Firefox without a window beside the
+                        # sign-in: once both have ended, the action changes the
+                        # phase before anything else runs.
+                        while any(task and not task.done() for task in (self.warm_task, self.check)):
+                            await self.cancel_warm()
+                            await self.cancel_check()
                     return web.json_response(await self.setup.action(body))
                 except ValueError as error:
                     return web.json_response({"error": str(error)}, status=400)
@@ -477,7 +482,7 @@ class Companion:
                 self.idle_task = asyncio.create_task(self.close_idle_browser())
 
     async def cancel_warm(self):
-        if self.warm_task and not self.warm_task.done():
+        while self.warm_task and not self.warm_task.done():
             self.warm_task.cancel()
             await asyncio.gather(self.warm_task, return_exceptions=True)
         self.warm_task = None

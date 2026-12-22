@@ -20,6 +20,7 @@ from driver import Browser, BrowserNotReady, BrowserQobuzOutage, BrowserSessionE
 from bidi_fixture import ClosedSocket, live_process
 from setup import Setup
 from test_setup import Page
+import companion
 import driver
 from websockets.protocol import State
 
@@ -1342,6 +1343,100 @@ class ColdStartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status, answer["code"]), (503, "starting"))
         self.assertEqual(self.companion.setup.phase, "login")
         self.assertIsNone(self.companion.session)
+
+    async def test_an_expiry_seen_after_a_sign_out_does_not_undo_it(self):
+        # A track being prepared may find no session once the user signed out:
+        # that is no expiry to recover from.
+        for action in ("disconnect", "cancel", "change"):
+            with self.subTest(action=action):
+                await self.companion.setup.action({"action": "verified"})
+                _, page = self.player(ready=False, loaded=True, probe=(401, 200))
+                await self.post("/setup", action=action)
+                self.companion.expire()
+                self.companion.expire("account_refused")
+                self.assertFalse(self.companion.setup.snapshot()["recoverable"])
+                page.ready = True
+                await self.post("/session")
+                self.assertEqual(self.companion.setup.phase, "login")
+
+    async def test_a_failed_sign_in_is_not_an_expiry_to_recover_from(self):
+        # The user chose to sign in again, and did not finish.
+        self.player(ready=False, loaded=True, probe=(401, 200))
+        await self.post("/session")
+        self.assertTrue(self.companion.setup.snapshot()["recoverable"])
+        self.companion.start_browser = AsyncMock(side_effect=OSError("fixture"))
+        await self.companion.setup.action({"action": "login"})
+        await asyncio.wait_for(self.companion.setup.task, 5)
+        snapshot = self.companion.setup.snapshot()
+        self.assertEqual((snapshot["phase"], snapshot["recoverable"]), ("login", False))
+
+    async def test_only_a_setup_at_sign_in_is_recoverable(self):
+        self.companion.lapsed_at = time.monotonic()
+        for phase in ("detect", "waiting", "checking", "verify", "ready", "login"):
+            self.companion.setup.phase = phase
+            self.assertEqual(self.companion.setup.snapshot()["recoverable"], phase == "login", phase)
+
+    def endless_check(self):
+        """An account check under way that ends only when cancelled."""
+        self.player()
+        started = asyncio.Event()
+        async def account(**_):
+            started.set()
+            await asyncio.Event().wait()
+        self.companion.account = account
+        asked = asyncio.create_task(self.post("/session"))
+        return started, asked
+
+    async def test_the_window_and_the_shutdown_end_the_check_under_way(self):
+        for ending in ("open", "close"):
+            with self.subTest(ending=ending):
+                started, asked = self.endless_check()
+                await asyncio.wait_for(started.wait(), 5)
+                check = self.companion.check
+                if ending == "open":
+                    self.assertEqual((await self.post("/open"))[0], 200)
+                else:
+                    await self.companion.close()
+                self.assertTrue(check.cancelled())
+                self.assertEqual((await asked)[0], 503)
+
+    async def test_a_firefox_opened_for_the_check_closes_when_idle(self):
+        self.player()
+        self.assertIsNone(self.companion.idle_task)
+        self.assertEqual((await self.post("/session"))[0], 200)
+        self.assertFalse(self.companion.idle_task.done())
+
+    async def test_warming_outlasts_the_start_of_firefox(self):
+        # Cut short, it closes the Firefox the account check waits for.
+        self.assertGreaterEqual(companion.WARM_SECONDS, 2 * driver.STARTUP_SECONDS)
+
+    async def test_no_check_or_warming_starts_between_a_choice_and_its_effect(self):
+        # A page asks for the account, and another warms Firefox, in the very
+        # moment the check under way ends for the sign-in: a Firefox without a
+        # window would then take the profile from the one the user needs.
+        for path in ("/session", "/warm"):
+            with self.subTest(path=path):
+                await self.companion.setup.action({"action": "verified"})
+                started, asked = self.endless_check()
+                await asyncio.wait_for(started.wait(), 5)
+                late, starts = [], []
+                async def start(visible=False):
+                    starts.append((self.companion.setup.phase, visible))
+                    await asyncio.Event().wait()
+                self.companion.check.add_done_callback(
+                    lambda _: late.append(asyncio.create_task(self.post(path, wait=0.1))))
+                self.companion.start_browser = start
+                account = Companion.account
+                self.companion.account = lambda **options: account(self.companion, **options)
+                await self.post("/setup", action="login")
+                self.assertEqual(self.companion.setup.phase, "waiting")
+                for _ in range(20):
+                    await POLL(0)
+                self.assertEqual(starts, [("waiting", True)])
+                self.assertTrue(self.companion.check is None or self.companion.check.done())
+                self.assertTrue(self.companion.warm_task is None or self.companion.warm_task.done())
+                await asyncio.gather(asked, *late)
+                await self.companion.setup.cancel()
 
     async def test_the_sign_in_wait_is_not_asked_for_an_account(self):
         _, page = self.player(ready=False, loaded=True, probe=(503, 503))
