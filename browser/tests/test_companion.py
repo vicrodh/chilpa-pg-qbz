@@ -17,6 +17,21 @@ from aiohttp.test_utils import TestClient, TestServer
 from companion import CAPTURE_ATTEMPTS, Companion, Job
 from driver import Browser, BrowserQobuzOutage, BrowserSessionExpired
 from bidi_fixture import ClosedSocket, live_process
+import driver
+from websockets.protocol import State
+
+POLL = asyncio.sleep
+
+
+class QuickPolls:
+    """The driver's asyncio, with its polling pauses cut to a yield."""
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    @staticmethod
+    async def sleep(_, result=None):
+        await POLL(0)
+        return result
 from launch import command, normalize, storage_paths
 from pcm import header
 
@@ -892,6 +907,105 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 409)
         self.assertEqual(response.content_type, "application/json")
         self.assertTrue((await response.json())["error"])
+
+    def asking_browser(self, outage):
+        """A live browser whose probe answers `outage`, counting the questions."""
+        browser = SimpleNamespace(process=SimpleNamespace(returncode=None), connected=True, close=AsyncMock(),
+                                  outage=AsyncMock(side_effect=outage) if callable(outage) else AsyncMock(return_value=outage))
+        self.companion.browser = browser
+        return browser
+
+    async def test_a_track_that_fails_while_qobuz_is_down_reports_the_outage_once(self):
+        # The whole preparation, with the real capture and browser: the player
+        # loads, but no media comes in any of the three attempts.
+        browser = Browser(Path(self.temp.name), "fixture", headless=True)
+        browser.context = "page"
+        browser.ws = SimpleNamespace(state=State.OPEN, close=AsyncMock())
+        browser.process = live_process()
+        browser.command = AsyncMock(return_value={})
+        expressions = []
+        async def evaluate(expression, **_):
+            expressions.append(expression)
+            if expression == getattr(driver, "PROBE", None):
+                return json.dumps([503, 503])
+            if "__relay.prepare(" in expression:
+                return json.dumps({"available": True, "duration_ms": 180000})
+            if "drain()" in expression:
+                return json.dumps({"data": "", "error": "", "format": None})
+            if "stats" in expression:
+                return "null"
+            return expression in ("!!window.__relay?.ready()", "window.__relay.local()", "window.__relay.localSelected()") or None
+        browser.evaluate = evaluate
+        browser.outage = AsyncMock(wraps=getattr(browser, "outage", AsyncMock(return_value=None)))
+        self.companion.browser = browser
+        job = Job("42", 27, "fixture", self.companion.cache / "fixture.wav")
+        with patch("driver.asyncio", QuickPolls()):
+            await asyncio.wait_for(self.companion.prepare(job), 30)
+        events = [event for event in self.events() if event["event"] in ("capture_failed", "preparation_failed")]
+        self.assertEqual([event.get("error") for event in events[:3]],
+                         ["The player delivered no initial media after one retry"] * CAPTURE_ATTEMPTS)
+        self.assertEqual(job.error_code, "qobuz_outage")
+        self.assertEqual(job.error_status, 503)
+        self.assertEqual(events[-1], {"event": "preparation_failed", "track": "42", "type": "BrowserQobuzOutage",
+                                      "code": "qobuz_outage", "attempts": CAPTURE_ATTEMPTS, "status": 503})
+        self.assertEqual((self.companion.last_error_code, self.companion.last_error_status), ("qobuz_outage", 503))
+        # Once for the track, after its last attempt: not once per attempt.
+        browser.outage.assert_awaited_once()
+        self.assertEqual(expressions.count(driver.PROBE), 1)
+        self.companion.browser = None
+
+    async def test_qobuz_is_not_asked_after_an_expired_session_or_a_final_failure(self):
+        for failure, code in ((BrowserSessionExpired("fixture"), "session_expired"),
+                              (RuntimeError("The browser returned an incomplete preview"), "track_stream_mismatch"),
+                              (RuntimeError("This track is not available for full streaming"), "preparation_failed")):
+            with self.subTest(failure=str(failure)):
+                browser = self.asking_browser(503)
+                self.companion.capture = AsyncMock(side_effect=failure)
+                job = Job("42", 27, "fixture", self.companion.cache / "fixture.wav")
+                await self.companion.prepare(job)
+                self.assertEqual(job.error_code, code)
+                browser.outage.assert_not_awaited()
+        self.companion.browser = None
+
+    async def test_qobuz_is_not_asked_when_a_retry_plays(self):
+        browser = self.asking_browser(503)
+        pcm = bytes(range(256)) * 64
+        prefix, _ = self.retried(pcm, [RuntimeError("The player delivered no initial media after one retry"), pcm])
+        job = Job("7", 27, "retry", self.companion.cache / "retry.wav")
+        await self.companion.prepare(job)
+        self.assertEqual(job.error, "")
+        self.assertEqual(job.path.read_bytes(), prefix + pcm)
+        browser.outage.assert_not_awaited()
+        self.companion.browser = None
+
+    async def test_qobuz_is_not_asked_through_a_browser_that_cannot_answer(self):
+        for dead in ({"connected": False}, {"process": SimpleNamespace(returncode=0)}):
+            with self.subTest(**{key: str(value) for key, value in dead.items()}):
+                browser = self.asking_browser(503)
+                for key, value in dead.items():
+                    setattr(browser, key, value)
+                self.companion.capture = AsyncMock(side_effect=RuntimeError("Firefox control connection closed"))
+                job = Job("42", 27, "fixture", self.companion.cache / "fixture.wav")
+                await self.companion.prepare(job)
+                self.assertEqual(job.error_code, "preparation_failed")
+                browser.outage.assert_not_awaited()
+        self.companion.browser = None
+
+    async def test_a_track_cancelled_while_qobuz_is_asked_is_reported_cancelled(self):
+        asked = asyncio.Event()
+        async def outage():
+            asked.set()
+            await asyncio.Event().wait()
+        self.asking_browser(outage)
+        self.companion.capture = AsyncMock(side_effect=RuntimeError("The player stopped delivering media"))
+        job = Job("42", 27, "fixture", self.companion.cache / "fixture.wav")
+        job.task = asyncio.create_task(self.companion.prepare(job))
+        await asyncio.wait_for(asked.wait(), 5)
+        job.task.cancel()
+        await asyncio.gather(job.task, return_exceptions=True)
+        self.assertEqual(job.error, "Preparation cancelled")
+        self.assertTrue(job.finished.is_set())
+        self.companion.browser = None
 
     async def test_stop_does_not_cut_short_a_cancellation_under_way(self):
         job = Job("42", 27, "new", self.companion.cache / "pending.wav")

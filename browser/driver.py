@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 import socket
 import sys
+import time
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
@@ -15,10 +16,25 @@ from launch import command as launch_command, external_environment
 ROOT = Path(__file__).resolve().parent
 STARTUP_SECONDS = 30
 QOBUZ_OUTAGE_STATUSES = (502, 503, 504)
+# Asked of Qobuz only after an operation failed, from the player's page and
+# without its session: the API's account check and the player's own address.
+# Qobuz up answers them 4xx and 2xx; only 502, 503 and 504 count. A request
+# that fails, for any reason, answers 0, which claims nothing.
+PROBE = (
+    "(async()=>{const signal=AbortSignal.timeout(5000);"
+    "const status=(url,options)=>fetch(url,{cache:'no-store',signal,...options}).then(r=>r.status,()=>0);"
+    "return JSON.stringify(await Promise.all(["
+    "status('https://www.qobuz.com/api.json/0.2/user/get',{headers:{'X-App-Id':'798273057'}}),"
+    "status('https://play.qobuz.com/',{method:'HEAD'})]));})()"
+)
+# One answer serves every failure for this long.
+PROBE_SECONDS = 30
+# The probe's own bound, past the 5 s of its requests.
+PROBE_WAIT = 8
 
 
 class BrowserQobuzOutage(RuntimeError):
-    """Qobuz's web player or API responded with a 502/503/504 outage status."""
+    """Qobuz answered 502, 503 or 504 when asked after an operation failed."""
     def __init__(self, status=502):
         code = int(status) if str(status).isdigit() else 502
         self.status = code if code in QOBUZ_OUTAGE_STATUSES else 502
@@ -59,6 +75,7 @@ class Browser:
         self.process = None
         self.instance = None
         self.ws = None
+        self.probed = None
 
     async def command(self, method, params):
         async with self.lock:
@@ -218,8 +235,8 @@ class Browser:
                 return
             await asyncio.sleep(0.1)
         if await self.evaluate("!!window.__zbq?.ready() && !window.__relay?.ready()"):
-            raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
-        raise RuntimeError("Firefox player did not become ready")
+            await self.blame(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
+        await self.blame(RuntimeError("Firefox player did not become ready"))
 
     async def account(self):
         for _ in range(60):
@@ -227,12 +244,65 @@ class Browser:
                 break
             await asyncio.sleep(0.1)
         else:
-            raise BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings")
-        return json.loads(
-            await self.evaluate(
-                "(async()=>JSON.stringify(await window.__relay.account()))()"
+            await self.unready_account()
+        try:
+            return json.loads(
+                await self.evaluate(
+                    "(async()=>JSON.stringify(await window.__relay.account()))()"
+                )
             )
-        )
+        except BrowserPageOperationError as error:
+            await self.blame(error)
+
+    async def unready_account(self):
+        """account() found no ready player. Without a window, a page that did
+        not load while Qobuz serves the player now is loaded once more and
+        judged again; the sign-in window is never reloaded. A player still not
+        ready is an expired session, unless Qobuz is down."""
+        if self.headless and not await self.evaluate("!!window.__zbq?.ready()"):
+            answers = await self.probe()
+            if not await self.outage() and 200 <= answers[1] < 400:
+                await self.command(
+                    "browsingContext.navigate",
+                    {
+                        "context": self.context,
+                        "url": "https://play.qobuz.com/",
+                        "wait": "complete",
+                    },
+                )
+                for _ in range(60):
+                    if await self.evaluate("!!window.__relay?.ready()"):
+                        return
+                    await asyncio.sleep(0.1)
+        await self.blame(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
+
+    async def probe(self):
+        """Qobuz's answers to PROBE, [API, player], 0 for none. Asked at most
+        once in PROBE_SECONDS, and only by an operation that already failed; a
+        probe that fails answers [0, 0]."""
+        now = time.monotonic()
+        if self.probed and now - self.probed[0] < PROBE_SECONDS:
+            return self.probed[1]
+        answers = [0, 0]
+        try:
+            value = json.loads(await asyncio.wait_for(self.evaluate(PROBE), PROBE_WAIT))
+            if type(value) is list and len(value) == 2 and all(type(status) is int for status in value):
+                answers = value
+        except Exception:
+            pass
+        self.probed = (now, answers)
+        return answers
+
+    async def outage(self):
+        """The 502, 503 or 504 Qobuz answers now, if it does."""
+        return next((status for status in await self.probe() if status in QOBUZ_OUTAGE_STATUSES), None)
+
+    async def blame(self, error):
+        """Raise `error`, or the outage that explains it if Qobuz is down now."""
+        status = await self.outage()
+        if status:
+            raise BrowserQobuzOutage(status) from error
+        raise error
 
     async def remember_session(self):
         if not await self.evaluate("window.__relay.rememberSession()"):

@@ -3,6 +3,8 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from setup import Setup
+import driver
 from driver import Browser, BrowserPageOperationError, BrowserQobuzOutage, BrowserSessionExpired
 from bidi_fixture import ClosedSocket, live_process
 from websockets.protocol import State
@@ -239,7 +242,10 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         with patch("driver.asyncio.sleep", new=AsyncMock()):
             with self.assertRaises(RuntimeError):
                 await browser.local()
-        self.assertEqual(browser.evaluate.await_count, 61)
+        # Sixty readiness checks, the expired-session check, and the one
+        # question to Qobuz that a failure asks.
+        self.assertEqual(browser.evaluate.await_count, 62)
+        self.assertEqual(browser.evaluate.await_args_list[-1].args[0], driver.PROBE)
 
     async def test_empty_capture_retries_once_and_preserves_the_first_media_reply(self):
         browser = Browser(self.root, "fixture")
@@ -423,3 +429,210 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.setup.problem_code, "")
         self.assertEqual(self.setup.problem_status, 0)
 
+
+class Page:
+    """The player's page as evaluate() sees it, and Qobuz's answers to the probe.
+    `loaded`: the official player loaded; `ready`: with a signed-in session."""
+
+    def __init__(self, browser, *, ready=True, loaded=True, probe=(401, 200), account=None, reloaded=None):
+        self.ready, self.loaded, self.probe, self.account, self.reloaded = ready, loaded, probe, account, reloaded
+        self.expressions = []
+        self.navigations = 0
+        browser.evaluate = self.evaluate
+        browser.command = self.command
+
+    @property
+    def probes(self):
+        return self.expressions.count(getattr(driver, "PROBE", None))
+
+    async def command(self, method, params):
+        if method == "browsingContext.navigate":
+            self.navigations += 1
+            if self.reloaded:
+                self.ready, self.loaded = self.reloaded
+        return {}
+
+    async def evaluate(self, expression, **_):
+        self.expressions.append(expression)
+        if expression == getattr(driver, "PROBE", None):
+            if isinstance(self.probe, BaseException) or callable(self.probe):
+                if callable(self.probe):
+                    return await self.probe()
+                raise self.probe
+            return self.probe if isinstance(self.probe, str) else json.dumps(list(self.probe))
+        if "__relay.account()" in expression:
+            if self.account:
+                raise self.account
+            return json.dumps({"id": 7})
+        if expression == "!!window.__zbq?.ready() && !window.__relay?.ready()":
+            return self.loaded and not self.ready
+        if expression == "!!window.__zbq?.ready()":
+            return self.loaded
+        if expression == "!!window.__relay?.ready()":
+            return self.ready
+        if "__relay.prepare(" in expression:
+            return json.dumps({"available": True, "duration_ms": 180000})
+        if expression in ("window.__relay.local()", "window.__relay.localSelected()"):
+            return True
+        if "drain()" in expression:
+            return json.dumps({"data": "AQID", "error": "", "format": {"sample_rate": 48000, "frames": 48000 * 180}})
+        return None
+
+
+class ProbeTests(unittest.IsolatedAsyncioTestCase):
+    """After an operation failed, the browser asks Qobuz once whether it is
+    down; nothing else asks, and only 502, 503 or 504 from Qobuz count."""
+
+    def browser(self, *, headless=False, **page):
+        browser = Browser(Path("unused"), "fixture", headless=headless)
+        browser.context = "page"
+        return browser, Page(browser, **page)
+
+    async def test_a_working_page_never_asks_qobuz(self):
+        for headless in (False, True):
+            with self.subTest(headless=headless):
+                browser, page = self.browser(headless=headless, probe=(503, 503))
+                self.assertEqual(await browser.account(), {"id": 7})
+                await browser.wait_ready()
+                await browser.local()
+                await browser.prepare_capture("42", 27)
+                await browser.start_capture("42", 27, already_started=True)
+                self.assertEqual(page.probes, 0)
+                self.assertFalse(any("qobuz.com/api.json" in expression for expression in page.expressions))
+                self.assertEqual(page.navigations, 0)
+
+    async def test_a_page_that_did_not_load_while_qobuz_is_down_is_an_outage(self):
+        for operation in ("wait_ready", "account"):
+            for answers, status in (((0, 503), 503), ((502, 0), 502), ((504, 503), 504)):
+                with self.subTest(operation=operation, answers=answers):
+                    browser, page = self.browser(ready=False, loaded=False, probe=answers)
+                    with patch("driver.asyncio.sleep", new=AsyncMock()):
+                        with self.assertRaises(BrowserQobuzOutage) as caught:
+                            await getattr(browser, operation)()
+                    self.assertEqual(caught.exception.status, status)
+                    self.assertEqual(page.probes, 1)
+
+    async def test_a_player_without_session_is_expired_unless_qobuz_is_down(self):
+        for operation in ("wait_ready", "account"):
+            with self.subTest(operation=operation, qobuz="up"):
+                browser, _ = self.browser(ready=False, probe=(401, 200))
+                with patch("driver.asyncio.sleep", new=AsyncMock()):
+                    with self.assertRaises(BrowserSessionExpired):
+                        await getattr(browser, operation)()
+            with self.subTest(operation=operation, qobuz="down"):
+                # The player could not restore the session from an API that is down.
+                browser, _ = self.browser(ready=False, probe=(503, 200))
+                with patch("driver.asyncio.sleep", new=AsyncMock()):
+                    with self.assertRaises(BrowserQobuzOutage) as caught:
+                        await getattr(browser, operation)()
+                self.assertEqual(caught.exception.status, 503)
+
+    async def test_an_unloaded_page_while_qobuz_answers_keeps_the_earlier_answer(self):
+        browser, _ = self.browser(ready=False, loaded=False, probe=(401, 200))
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaises(BrowserSessionExpired):
+                await browser.account()
+            with self.assertRaises(RuntimeError) as caught:
+                await browser.wait_ready()
+        self.assertEqual(str(caught.exception), "Firefox player did not become ready")
+
+    async def test_a_failed_account_check_is_blamed_on_qobuz_only_when_it_is_down(self):
+        failure = BrowserPageOperationError("window.__relay.account()", {"text": "Error: Firefox account validation failed"})
+        browser, _ = self.browser(account=failure, probe=(504, 0))
+        with self.assertRaises(BrowserQobuzOutage) as caught:
+            await browser.account()
+        self.assertEqual(caught.exception.status, 504)
+        browser, _ = self.browser(account=failure, probe=(400, 200))
+        with self.assertRaises(BrowserPageOperationError) as caught:
+            await browser.account()
+        self.assertIs(caught.exception, failure)
+
+    async def test_one_probe_answers_the_failures_of_thirty_seconds(self):
+        browser, page = self.browser(ready=False, loaded=False, probe=(503, 503))
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            for _ in range(5):
+                with self.assertRaises(BrowserQobuzOutage):
+                    await browser.account()
+            self.assertEqual(page.probes, 1)
+            # Thirty seconds later Qobuz answers again; it is asked again.
+            asked, answers = browser.probed
+            browser.probed = (asked - driver.PROBE_SECONDS - 1, answers)
+            page.probe = (401, 200)
+            with self.assertRaises(BrowserSessionExpired):
+                await browser.account()
+        self.assertEqual(page.probes, 2)
+
+    async def test_a_probe_that_fails_claims_nothing(self):
+        async def never():
+            await asyncio.Event().wait()
+        failures = {
+            "timeout": asyncio.TimeoutError(),
+            "closed": driver.__dict__.get("BrowserDisconnected", RuntimeError)("closed"),
+            "page": BrowserPageOperationError("probe", {"text": "TypeError: NetworkError when attempting to fetch resource."}),
+            "no answer": (0, 0),
+            "malformed": "null",
+            "hangs": never,
+        }
+        for name, probe in failures.items():
+            with self.subTest(probe=name):
+                browser, page = self.browser(ready=False, loaded=False, probe=probe)
+                with patch("driver.asyncio.sleep", new=AsyncMock()), patch("driver.PROBE_WAIT", 0.05, create=True):
+                    with self.assertRaises(BrowserSessionExpired):
+                        await asyncio.wait_for(browser.account(), 5)
+                self.assertEqual(page.navigations, 0)
+
+    async def test_without_a_window_a_page_that_did_not_load_is_loaded_once_more(self):
+        # The page left by an earlier failure, while Qobuz serves the player now.
+        browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200), reloaded=(True, True))
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            self.assertEqual(await browser.account(), {"id": 7})
+        self.assertEqual(page.navigations, 1)
+        # Once only, then the earlier answer.
+        browser, page = self.browser(headless=True, ready=False, loaded=False, probe=(401, 200))
+        with patch("driver.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaises(BrowserSessionExpired):
+                await browser.account()
+        self.assertEqual(page.navigations, 1)
+
+    async def test_the_sign_in_window_and_a_page_qobuz_cannot_serve_are_never_reloaded(self):
+        cases = {
+            "window": dict(headless=False, probe=(401, 200)),
+            "qobuz down": dict(headless=True, probe=(503, 503)),
+            "no answer": dict(headless=True, probe=(0, 0)),
+            "player fails otherwise": dict(headless=True, probe=(401, 500)),
+            "player loaded without session": dict(headless=True, loaded=True, probe=(401, 200)),
+        }
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                case = {"loaded": False, **case}
+                browser, page = self.browser(ready=False, reloaded=(True, True), **case)
+                with patch("driver.asyncio.sleep", new=AsyncMock()):
+                    with self.assertRaises(RuntimeError):
+                        await browser.account()
+                self.assertEqual(page.navigations, 0)
+
+    @unittest.skipUnless(shutil.which("node"), "runs the probe's own script with Node")
+    def test_the_probe_asks_qobuz_without_the_session_and_reads_failures_as_no_answer(self):
+        script = """
+const answers = JSON.parse(process.argv[1]), calls = [];
+globalThis.fetch = (url, options) => {
+  calls.push({url, method: options.method || "GET", cache: options.cache, headers: options.headers || {},
+              signal: options.signal instanceof AbortSignal});
+  const answer = answers[calls.length - 1];
+  return answer === "reject" ? Promise.reject(new TypeError("NetworkError")) : Promise.resolve({status: answer});
+};
+(async () => console.log(JSON.stringify({result: JSON.parse(await (%s)), calls})))();
+""" % getattr(driver, "PROBE", "Promise.reject(new Error('no probe'))")
+        for answers, expected in (([401, 200], [401, 200]), ([503, 503], [503, 503]), (["reject", 504], [0, 504]),
+                                  (["reject", "reject"], [0, 0])):
+            with self.subTest(answers=answers):
+                run = subprocess.run(["node", "-e", script, json.dumps(answers)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                output = json.loads(run.stdout)
+                self.assertEqual(output["result"], expected)
+                api, player = output["calls"]
+                self.assertEqual(api["url"], "https://www.qobuz.com/api.json/0.2/user/get")
+                self.assertEqual(api["headers"], {"X-App-Id": "798273057"})
+                self.assertEqual((api["method"], player["method"]), ("GET", "HEAD"))
+                self.assertEqual(player["url"], "https://play.qobuz.com/")
+                self.assertTrue(all(call["cache"] == "no-store" and call["signal"] for call in output["calls"]))

@@ -784,6 +784,12 @@ class Companion:
                         self.record({"event": "capture_failed", "track": job.track, "quality": job.quality,
                                      "served": job.available, "size": job.size, "retry": retry, **info})
                         if not retry:
+                            status = None
+                            if str(error) not in FINAL_CAPTURE_ERRORS and not isinstance(error, BrowserQobuzOutage):
+                                # Asked once per track, after its last attempt failed.
+                                status = await self.outage()
+                            if status:
+                                raise BrowserQobuzOutage(status) from error
                             raise
                 self.player_dirty = False
                 self.last_track = job.track
@@ -858,6 +864,14 @@ class Companion:
             if self.idle_task:
                 self.idle_task.cancel()
             self.idle_task = asyncio.create_task(self.close_idle_browser())
+
+    async def outage(self):
+        """The 502, 503 or 504 Qobuz answers now, asked through the browser if
+        it can still ask; None when it does not say."""
+        browser = self.browser
+        if browser is None or browser.process.returncode is not None or not browser.connected:
+            return None
+        return await browser.outage()
 
     async def close_idle_browser(self):
         await asyncio.sleep(IDLE_BROWSER_SECONDS)
