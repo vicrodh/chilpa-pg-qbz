@@ -75,13 +75,13 @@ impl Runtime {
   }
 
   /// How long a call may wait for the account of a browser still starting,
-  /// inside what Chilpa gives it: 60 to 90 s a page, 20 s a track to play and
-  /// 30 s most others, whose own requests come after the wait.
+  /// inside what Chilpa gives it: 60 to 90 s a page, 20 s a track to play, 4 s
+  /// its lyrics and 30 s most others, whose own requests come after the wait.
   fn patience(method: &str) -> Option<Duration> {
     Some(Duration::from_secs(match method {
       "page.get" => 40,
       "track.resolve" => 17,
-      "track.lyrics" => 8,
+      "track.lyrics" => 3,
       "home" | "library.list" | "album.get" | "artist.get" | "playlist.get" | "search"
       | "track.get" | "favorites.set" | "page.action" => 18,
       _ => return None,
@@ -340,6 +340,8 @@ fn source_navigation(spanish: bool, collections: bool, articles: bool) -> Vec<Va
   entries
 }
 
+#[cfg(test)]
+mod account_tests;
 #[cfg(test)]
 mod tests {
   use super::*;
