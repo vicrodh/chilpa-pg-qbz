@@ -53,9 +53,23 @@ READY_POLLS = 60
 # A player that loaded gets this many more to show its account before its
 # session counts as expired: it finds its store before it restores the session.
 SETTLE_POLLS = 60
-# A page still loading gets this many more before it is loaded again, which on
-# a slow machine would only start the wait over.
+# A page without its player gets this many more between two looks at it.
 LOAD_POLLS = 40
+# Milliseconds since the page finished loading, -1 while it loads. A page that
+# is still blank waits for its first navigation to arrive.
+PAGE_AGE = (
+    "(()=>{const end=performance.getEntriesByType('navigation')[0]?.loadEventEnd;"
+    "return document.readyState==='complete'&&location.protocol!=='about:'&&end"
+    "?Math.round(performance.now()-end):-1;})()"
+)
+# A page is loaded again only if it finished this long ago and shows no player,
+# or still loads this long after it was asked for: loading a slow page again
+# only starts it over.
+FINISHED_SECONDS = 20
+STUCK_SECONDS = 120
+# Loads after the first until the account answers. A page that needs more does
+# not work; Firefox starts anew once nobody asked for a while.
+MAX_RELOADS = 3
 
 
 class BrowserQobuzOutage(RuntimeError):
@@ -114,6 +128,11 @@ class Browser:
         self.ws = None
         self.probed = None
         self.reloaded = None
+        # When the player's page was last asked for, whether Qobuz was asked
+        # about that load, and how many loads followed the first.
+        self.navigated = None
+        self.questioned = False
+        self.reloads = 0
 
     async def command(self, method, params):
         async with self.lock:
@@ -239,14 +258,7 @@ class Browser:
         )
         await self.command("script.addPreloadScript", {"functionDeclaration": code})
         try:
-            await self.command(
-                "browsingContext.navigate",
-                {
-                    "context": self.context,
-                    "url": "https://play.qobuz.com/",
-                    "wait": "complete",
-                },
-            )
+            await self.open_player()
         except asyncio.TimeoutError:
             # The page goes on loading, and its readiness is asked apart from
             # this. Closing Firefox here would only start a slow machine over.
@@ -259,9 +271,10 @@ class Browser:
                 {"context": self.ui, "url": landing, "wait": "complete"},
             )
 
-    async def reset_player(self):
-        # A stopped MSE stream may retain only media fragments, without its init
-        # segment. Each preparation starts with a fresh page and capture hooks.
+    async def open_player(self):
+        """Loads the player's page; a timeout leaves it loading."""
+        self.navigated = time.monotonic()
+        self.questioned = False
         await self.command(
             "browsingContext.navigate",
             {
@@ -270,6 +283,11 @@ class Browser:
                 "wait": "complete",
             },
         )
+
+    async def reset_player(self):
+        # A stopped MSE stream may retain only media fragments, without its init
+        # segment. Each preparation starts with a fresh page and capture hooks.
+        await self.open_player()
         await self.wait_ready()
 
     async def becomes_ready(self, polls):
@@ -289,10 +307,32 @@ class Browser:
             return "ready"
         return "expired" if await self.evaluate(loaded) else "loading"
 
+    async def page_age(self):
+        """Seconds since the page finished loading: negative while it loads,
+        endless once it takes too long to be only slow."""
+        age = await self.evaluate(PAGE_AGE)
+        if type(age) not in (int, float):
+            return float("inf")
+        if age >= 0:
+            return age / 1000
+        if self.navigated is None:
+            self.navigated = time.monotonic()
+        return -1 if time.monotonic() - self.navigated < STUCK_SECONDS else float("inf")
+
+    async def still_loading(self):
+        """Whether a page without its player may yet show it by itself."""
+        return await self.page_age() < FINISHED_SECONDS
+
     async def wait_ready(self, *, probe=True):
         if await self.becomes_ready(READY_POLLS):
             return
         state = await self.judge()
+        if state == "loading" and await self.page_age() < 0:
+            # Failing here has a preparation load the page again.
+            while state == "loading" and await self.still_loading():
+                if await self.becomes_ready(LOAD_POLLS):
+                    return
+                state = await self.judge()
         if state == "ready":
             return
         if state == "expired":
@@ -322,6 +362,7 @@ class Browser:
                 refused = BrowserPageOperationError(ACCOUNT, {})
                 refused.status = account["http"]
                 raise refused
+            self.reloads = 0
             return account
         except BrowserPageOperationError as error:
             if not probe:
@@ -331,16 +372,25 @@ class Browser:
     async def unready_account(self, may_reload):
         """account() found no ready player: returns once it is, or says why
         not. A player that loaded and stays without an account is an expired
-        session; one that did not load says nothing about it. Without a window,
-        a page that did not load while Qobuz serves the player now is loaded
-        once more; the sign-in window is never reloaded. Qobuz down explains
-        either."""
+        session; one that did not load says nothing about it. A page still
+        loading is left to it. Without a window, one that finished or stopped
+        without its player while Qobuz serves it now is loaded again; the
+        sign-in window never is. Qobuz down explains either."""
+        not_ready = BrowserNotReady("Firefox player did not become ready")
         state = await self.judge()
         if state == "loading":
             if await self.becomes_ready(LOAD_POLLS):
                 return
             state = await self.judge()
-        if state == "loading" and self.headless:
+        if state == "loading" and await self.still_loading():
+            # Asked once per load, and on while Qobuz is known to be down: a
+            # slow page alone is no reason to ask again.
+            down = self.probed and any(status in QOBUZ_OUTAGE_STATUSES for status in self.probed[1])
+            if self.questioned and not down:
+                raise not_ready
+            self.questioned = True
+            await self.blame(not_ready)
+        if state == "loading" and self.headless and self.reloads < MAX_RELOADS:
             answers = await self.probe()
             asked = self.probed[0]
             # One reload per answer of Qobuz: the failures that share an answer
@@ -351,16 +401,13 @@ class Browser:
                 if await self.evaluate("!!window.__relay?.ready()"):
                     return
                 state = await self.judge()
-                if state == "loading" and may_reload():
+                if state == "loading" and may_reload() and not await self.still_loading():
                     self.reloaded = asked
-                    await self.command(
-                        "browsingContext.navigate",
-                        {
-                            "context": self.context,
-                            "url": "https://play.qobuz.com/",
-                            "wait": "complete",
-                        },
-                    )
+                    self.reloads += 1
+                    try:
+                        await self.open_player()
+                    except asyncio.TimeoutError:
+                        pass  # It goes on loading, as after the start.
                     if await self.becomes_ready(READY_POLLS + LOAD_POLLS):
                         return
                     state = await self.judge()
@@ -368,7 +415,7 @@ class Browser:
             return
         if state == "expired":
             await self.blame(BrowserSessionExpired("Sign in again with Firefox in the Qobuz settings"))
-        await self.blame(BrowserNotReady("Firefox player did not become ready"))
+        await self.blame(not_ready)
 
     async def probe(self):
         """Qobuz's answers to PROBE, [API, player], 0 for none. Asked at most

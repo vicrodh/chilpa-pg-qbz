@@ -247,9 +247,10 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         with patch("driver.asyncio.sleep", new=AsyncMock()):
             with self.assertRaises(RuntimeError):
                 await browser.local()
-        # Sixty readiness checks and the expired-session check, as before the
-        # probe: a player that did not become ready asks Qobuz nothing here.
-        self.assertEqual(browser.evaluate.await_count, 61)
+        # Sixty readiness checks, the expired-session check and whether the
+        # page still loads: a player that did not become ready asks Qobuz
+        # nothing here.
+        self.assertEqual(browser.evaluate.await_count, 62)
         self.assertNotIn(driver.PROBE, [call.args[0] for call in browser.evaluate.await_args_list])
 
     async def test_empty_capture_retries_once_and_preserves_the_first_media_reply(self):
@@ -454,6 +455,10 @@ class Page:
     def probes(self):
         return self.expressions.count(getattr(driver, "PROBE", None))
 
+    def age(self):
+        """Milliseconds since the page finished loading: an hour ago."""
+        return 3600000
+
     async def command(self, method, params):
         if method == "browsingContext.navigate":
             self.navigations += 1
@@ -477,6 +482,8 @@ class Page:
             if self.account:
                 raise self.account
             return json.dumps({"id": 7})
+        if expression == getattr(driver, "PAGE_AGE", None):
+            return self.age()
         if expression == "!!window.__zbq?.ready() && !window.__relay?.ready()":
             return self.loaded and not self.ready
         if expression == "!!window.__zbq?.ready()":
@@ -490,6 +497,158 @@ class Page:
         if "drain()" in expression:
             return json.dumps({"data": "AQID", "error": "", "format": {"sample_rate": 48000, "frames": 48000 * 180}})
         return None
+
+
+class SlowPage(Page):
+    """A page on a clock of its own: each navigation starts its load over. It
+    finishes `loads` seconds later, never if None, and the player shows up
+    with its account `boots` seconds after that. `later` replaces both from
+    the second navigation on."""
+
+    def __init__(self, browser, *, loads, boots=0, later=None, **page):
+        super().__init__(browser, **{"ready": False, "loaded": False, **page})
+        self.loads, self.boots, self.later = loads, boots, later
+        self.now = self.navigated = 1000.0
+
+    def __getattr__(self, name):
+        # Stands in for the driver's asyncio and time.
+        return getattr(asyncio, name)
+
+    def monotonic(self):
+        return self.now
+
+    async def sleep(self, delay, result=None):
+        self.now += delay
+        await real_sleep(0)
+        return result
+
+    async def create_subprocess_exec(self, *_, **__):
+        return live_process()
+
+    def age(self):
+        if self.loads is None or self.now < self.navigated + self.loads:
+            return -1
+        return round((self.now - self.navigated - self.loads) * 1000)
+
+    async def command(self, method, params):
+        if method == "browsingContext.navigate":
+            self.navigations += 1
+            if self.navigations > 1 and self.later:
+                self.loads, self.boots = self.later
+            self.navigated = self.now
+            if self.loads is None or self.loads > 25:
+                self.now += 25
+                raise asyncio.TimeoutError()
+            self.now += self.loads
+        return {"contexts": [{"context": "page"}]}
+
+    async def evaluate(self, expression, **options):
+        self.ready = self.loaded = self.age() >= self.boots * 1000
+        return await super().evaluate(expression, **options)
+
+
+class SlowLoadTests(unittest.IsolatedAsyncioTestCase):
+    """A slow page is let finish; only one that finished or stopped without
+    its player is loaded again, a few times at most."""
+
+    async def cold(self, **page):
+        """Firefox just started, with its first load under way."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        browser = Browser(Path(temp.name) / "profile", "fixture", headless=True)
+        page = SlowPage(browser, **page)
+        for target, stand_in in (("driver.asyncio", page), ("driver.time", page),
+                                 ("driver.connect", AsyncMock(return_value=SimpleNamespace(state=State.OPEN))),
+                                 ("driver.launch_command", lambda *_: ["firefox"])):
+            patcher = patch(target, stand_in)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        await browser.start(None)
+        return browser, page
+
+    async def ask(self, browser, page, seconds):
+        """Callers that ask all the time; when the account came, if it did."""
+        started, self.faults = page.now, []
+        while page.now < started + seconds:
+            try:
+                await browser.account()
+                return page.now - started
+            except (BrowserNotReady, BrowserQobuzOutage) as error:
+                self.faults.append(type(error))
+                page.now += 0.5
+        return None
+
+    async def test_a_slow_load_is_left_to_finish(self):
+        for loads, boots in ((45, 0), (45, 15), (60, 0), (60, 15), (90, 5)):
+            with self.subTest(loads=loads, boots=boots):
+                browser, page = await self.cold(loads=loads, boots=boots)
+                self.assertIsNotNone(await self.ask(browser, page, 200))
+                self.assertLess(page.now - page.navigated, loads + boots + 2)
+                self.assertEqual(page.navigations, 1)
+                # Once per load, however long it takes: is Qobuz down?
+                self.assertEqual(page.probes, 1)
+                self.assertEqual(set(self.faults), {BrowserNotReady})
+
+    async def test_a_preparation_waits_for_a_slow_load_too(self):
+        # The session is remembered for longer than an idle Firefox stays open:
+        # a track may be the first to ask for a page that is still loading.
+        for loads, boots in ((45, 0), (60, 15)):
+            with self.subTest(loads=loads, boots=boots):
+                browser, page = await self.cold(loads=loads, boots=boots)
+                await browser.local()
+                self.assertEqual((page.navigations, page.probes), (1, 0))
+
+    async def test_a_stuck_load_is_started_again(self):
+        browser, page = await self.cold(loads=None, later=(5, 1))
+        took = await self.ask(browser, page, 400)
+        self.assertIsNotNone(took)
+        self.assertGreater(took, 90)
+        self.assertLess(took, 150)
+        self.assertEqual(page.navigations, 2)
+
+    async def test_a_page_that_finished_without_its_player_is_started_again(self):
+        browser, page = await self.cold(loads=3, boots=10**6, later=(3, 1))
+        took = await self.ask(browser, page, 400)
+        self.assertLess(took, 45)
+        self.assertGreater(took, 20)
+        self.assertEqual(page.navigations, 2)
+
+    async def test_reloads_are_few_in_one_cold_start(self):
+        for loads in (None, 3):
+            with self.subTest(loads=loads):
+                browser, page = await self.cold(loads=loads, boots=10**6)
+                self.assertIsNone(await self.ask(browser, page, 900))
+                self.assertEqual(page.navigations, 1 + 3)
+                # A player that answers again starts a new count.
+                page.loads, page.boots = 0, 0
+                self.assertIsNotNone(await self.ask(browser, page, 60))
+                page.loads, page.boots = None, 0
+                self.assertIsNone(await self.ask(browser, page, 200))
+                self.assertGreater(page.navigations, 4)
+
+    async def test_qobuz_down_is_said_while_the_page_still_loads(self):
+        browser, page = await self.cold(loads=80, probe=(503, 0))
+        self.assertIsNotNone(await self.ask(browser, page, 200))
+        self.assertEqual(set(self.faults), {BrowserQobuzOutage})
+        self.assertEqual(page.navigations, 1)
+
+    @unittest.skipUnless(shutil.which("node"), "runs the page's own script with Node")
+    def test_the_age_of_a_page_counts_from_the_end_of_its_load(self):
+        script = """
+const [state, protocol, end] = JSON.parse(process.argv[1]);
+globalThis.document = {readyState: state};
+globalThis.location = {protocol};
+Object.defineProperty(globalThis, "performance", {value: {now: () => 5000.4,
+  getEntriesByType: () => end === null ? [] : [{loadEventEnd: end}]}});
+console.log(JSON.stringify(%s));
+""" % getattr(driver, "PAGE_AGE", "null")
+        # A blank page is one whose first navigation has not arrived yet.
+        for case, age in ((("complete", "https:", 2000), 3000), (("interactive", "https:", 0), -1), (("loading", "https:", 0), -1),
+                          (("complete", "https:", 0), -1), (("complete", "about:", 2000), -1), (("complete", "https:", None), -1)):
+            with self.subTest(case=case):
+                run = subprocess.run(["node", "-e", script, json.dumps(case)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout), age)
 
 
 class ProbeTests(unittest.IsolatedAsyncioTestCase):
