@@ -75,7 +75,8 @@ class ClosedSocket:
 
 def live_process():
     """A Firefox process that ends only when terminated."""
-    process = SimpleNamespace(returncode=None, kill=Mock(), order=[])
+    # Closing on Windows hands the ID to taskkill: this one names no process.
+    process = SimpleNamespace(pid="fixture", returncode=None, kill=Mock(), order=[])
     def terminate():
         process.order.append("terminate")
         process.returncode = 0
