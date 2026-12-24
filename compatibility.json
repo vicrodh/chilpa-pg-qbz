@@ -865,7 +865,7 @@
   },
   "package_name": "pg-qbz",
   "source_name": "Qobuz",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "validation_pending": false,
   "manifest_only_revision": {
     "original_tested_zip_sha256": "80d256ea96bb32feaf6a52511c5852acb138790ec566fe7999c4f90669edd3ce",
@@ -1055,6 +1055,26 @@
     "pending": [
       "macOS and Windows 0.1.9 packages are built and loaded in Chilpa 0.1.4 by CI; sign-in and playback were not repeated on them.",
       "Chilpa sends purpose play for every track.resolve, preloads included; a host that marks preloads would let the helper hand the slot over without the 3 s wait."
+    ]
+  },
+  "release_0_1_10": {
+    "source_tree": "e9e46430aa78fc7bf6bad1fc3d82f0f9e442a665",
+    "changes": [
+      "A player that has not finished loading is no longer taken for an expired session. Callers share one account check during a cold start, and a session judged expired returns to ready when the account answers.",
+      "A session Qobuz rejects is read again from Firefox once before it is called expired.",
+      "After an operation has failed, the helper asks once whether Qobuz is down; only 502, 503 or 504 is reported as an outage. Nothing is asked while playback works or while the user signs in.",
+      "A closed Firefox control connection ends the sign-in or starts a fresh browser, instead of failing every later request.",
+      "The settings form no longer empties while it waits for Firefox.",
+      "A host that marks its resolves gets the track the listener asked for before one read ahead; without the mark the 0.1.9 rules hold."
+    ],
+    "checks": [
+      "Package checks on the five platforms, on a self-hosted Mac for Apple Silicon, each package loaded in Chilpa 0.1.4 (run 51477850533).",
+      "Helper tests: 174 of 174 on Linux.",
+      "The owner confirmed on Linux that the settings no longer blink while the plugin is installed and signed in."
+    ],
+    "pending": [
+      "Sign-in and playback were not repeated on macOS and Windows.",
+      "With Chilpa minimized for more than ten minutes during a sign-in, the settings can stay on Waiting for Firefox. Refresh settings reads the result; Cancel asks to sign in again."
     ]
   }
 }
