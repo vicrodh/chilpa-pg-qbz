@@ -30,17 +30,19 @@ impl CatalogService {
       .ok_or_else(|| RpcFault::invalid("genre name"))?;
     let limit = request["limit"].as_u64().unwrap_or(60).clamp(1, 60) as u32;
     self.require_session().await?;
-    let genres = self
-      .memoized("genres", std::time::Duration::from_secs(86400), || async {
-        Ok(serialized(self.session.api.get_genres(None).await?))
-      })
-      .await?;
+    let genres = self.root_genres().await?;
     let folded = name.to_lowercase();
     let id = genres
       .as_array()
       .into_iter()
       .flatten()
-      .find(|genre| genre["name"].as_str().is_some_and(|name| name.trim().to_lowercase() == folded))
+      .find(|genre| {
+        genre["name"].as_str().is_some_and(|name| name.trim().to_lowercase() == folded)
+          || genre["id"]
+            .as_u64()
+            .and_then(items::canonical_root_genre)
+            .is_some_and(|canonical| canonical.eq_ignore_ascii_case(&folded))
+      })
       .and_then(|genre| genre["id"].as_u64());
     let Some(id) = id else {
       return Ok(json!({"shelves":[]}));
@@ -84,9 +86,7 @@ impl CatalogService {
       self.memoized(&editorial_key, std::time::Duration::from_secs(300), || async {
         Ok(serialized(self.session.api.get_discover_index(genres(filter)).await?))
       }),
-      self.memoized("genres", std::time::Duration::from_secs(86400), || async {
-        Ok(serialized(self.session.api.get_genres(None).await?))
-      }),
+      self.root_genres(),
       async {
         if tab == "editors" {
           Ok(json!([]))

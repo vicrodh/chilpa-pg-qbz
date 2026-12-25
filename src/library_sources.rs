@@ -2,9 +2,31 @@ use crate::projection;
 use qobuz_api::{library_pages::LibraryPage, ApiError, QobuzClient, Result};
 use serde_json::{json, Map, Value};
 use std::{
-  sync::Mutex,
+  sync::{Mutex, OnceLock},
   time::{Duration, Instant},
 };
+
+async fn ensure_root_genres(api: &QobuzClient) {
+  if projection::has_root_genres() {
+    return;
+  }
+  static RETRY: OnceLock<tokio::sync::Mutex<Option<Instant>>> = OnceLock::new();
+  let mut retry_at = RETRY.get_or_init(|| tokio::sync::Mutex::new(None)).lock().await;
+  if projection::has_root_genres() {
+    return;
+  }
+  if retry_at.is_some_and(|at| at > Instant::now()) {
+    return;
+  }
+  if let Ok(Ok(genres)) = tokio::time::timeout(Duration::from_secs(5), api.get_genres(None)).await {
+    projection::remember_root_genres(&genres);
+    if projection::has_root_genres() {
+      *retry_at = None;
+      return;
+    }
+  }
+  *retry_at = Some(Instant::now() + Duration::from_secs(600));
+}
 
 /// The kinds of row a library view lists, whatever its filters.
 pub(crate) fn view_kinds(view: &str) -> &'static [&'static str] {
@@ -111,6 +133,7 @@ impl LibraryGenres {
     let result = tokio::time::timeout(Duration::from_secs(10), api.get_genres(None)).await;
     let (options, lifetime) = match result {
       Ok(Ok(genres)) => {
+        projection::remember_root_genres(&genres);
         let options = genres
           .into_iter()
           .take(255)
@@ -205,6 +228,12 @@ impl LibrarySource {
     offset: u64,
     limit: u32,
   ) -> Result<SourcePage> {
+    if matches!(
+      self,
+      Self::FavoriteAlbums | Self::FavoriteTracks | Self::PurchasedAlbums | Self::PurchasedTracks
+    ) {
+      ensure_root_genres(api).await;
+    }
     let page = match self {
       Self::FavoriteAlbums => api.library_favorites_page("albums", limit, offset).await?,
       Self::FavoriteTracks => api.library_favorites_page("tracks", limit, offset).await?,
@@ -443,11 +472,10 @@ pub(crate) fn thin_card(raw: &Value, kind: &str, user_id: u64) -> Result<Value> 
       card.insert("year".into(), json!(year));
     }
   }
-  if let Some(genre) =
-    text(metadata, &["/genre/name"]).filter(|name| !name.eq_ignore_ascii_case("Music"))
-  {
-    put_text(&mut card, "genre", Some(genre))?;
-    card.insert("genres".into(), json!([genre]));
+  let genre_names = projection::genre_names_cached(metadata);
+  if !genre_names.is_empty() {
+    put_text(&mut card, "genre", Some(&genre_names.join(", ")))?;
+    card.insert("genres".into(), json!(genre_names));
   }
   let mut genres = Vec::new();
   for value in metadata
