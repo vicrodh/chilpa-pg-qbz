@@ -74,20 +74,12 @@ impl CatalogService {
   pub(crate) async fn root_genres(&self) -> RpcResult {
     self
       .memoized("genres", Duration::from_secs(86400), || async {
-        let found = self.session.api.get_genres(None).await?;
-        items::remember_root_genres(&found);
-        Ok(crate::catalog::navigation::serialized(found))
+        Ok(crate::catalog::navigation::serialized(self.session.api.get_genres(None).await?))
       })
       .await
   }
-  async fn ensure_root_genres(&self) {
-    if !items::has_root_genres() {
-      let _ = self.root_genres().await;
-    }
-  }
   pub(crate) async fn load_home(&self) -> RpcResult {
     self.require_session().await?;
-    self.ensure_root_genres().await;
     let discover =
       serde_json::to_value(self.session.api.get_discover_index(None).await?).unwrap_or_default();
     let shelves = [
@@ -150,9 +142,6 @@ impl CatalogService {
           _ => return Err(RpcFault::invalid("library kind")),
         };
         let favorites = self.session.api.get_favorites(&kind, limit as u32, offset as u32).await?;
-        if matches!(kind.as_str(), "albums" | "tracks") {
-          self.ensure_root_genres().await;
-        }
         let list = favorites.get(&kind);
         let total = list.and_then(|l| l.get("total")).and_then(Value::as_u64).unwrap_or(0);
         // This list is the account's favourites, so every item says so.
@@ -189,7 +178,6 @@ impl CatalogService {
           }
           Err(error) => return Err(error.into()),
         };
-        self.ensure_root_genres().await;
         let tracks: Vec<Value> = items::collection(record.get("tracks"))
           .iter()
           .map(|t| items::track_card(t, Some(&record)))
@@ -217,7 +205,6 @@ impl CatalogService {
     let reply = self.memoized(&format!("artist {id}"), CATALOG_FRESH, || async {
             self.require_session().await?;
             let found = serde_json::to_value(self.session.api.get_artist(id, true).await?).unwrap_or_default();
-            self.ensure_root_genres().await;
             let albums: Vec<Value> = items::collection(found.get("albums")).iter().map(items::album_card).collect();
             let mut artist = items::artist_card(&found);
             if let Some(biography) = found.pointer("/biography/content").filter(|b| b.is_string()) {
@@ -262,7 +249,6 @@ impl CatalogService {
       .memoized(&format!("search {} {limit}", text.to_lowercase()), CATALOG_FRESH, || async {
         self.require_session().await?;
         let found = self.session.api.catalog_search(&text, limit as u32, 0).await?;
-        self.ensure_root_genres().await;
         let read = |key: &str, map: fn(&Value) -> Value| -> Vec<Value> {
           items::collection(found.get(key)).iter().map(map).collect()
         };

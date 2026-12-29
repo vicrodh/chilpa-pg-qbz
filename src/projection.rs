@@ -1,11 +1,5 @@
 //! Projection rules shared by catalog responses and native pages.
 use serde_json::{json, Map, Value};
-use std::{
-  collections::HashMap,
-  sync::{OnceLock, RwLock},
-};
-
-const MAX_ROOT_GENRES: usize = 255;
 
 /// Canonical English names for Qobuz's global numeric top-level genre IDs.
 /// Qobuz binds `/genre/list` text to the account's regional store and ignores
@@ -28,41 +22,16 @@ pub(crate) fn canonical_root_genre(id: u64) -> Option<&'static str> {
   }
 }
 
-fn root_genres_store() -> &'static RwLock<HashMap<u64, String>> {
-  static ROOTS: OnceLock<RwLock<HashMap<u64, String>>> = OnceLock::new();
-  ROOTS.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-pub(crate) fn remember_root_genres(genres: &[qobuz_models::GenreInfo]) {
-  let mut map = HashMap::new();
-  for genre in genres {
-    let name = genre.name.trim();
-    if genre.id > 0 && !name.is_empty() && name.len() <= 128 && !name.eq_ignore_ascii_case("Music")
-    {
-      let resolved = canonical_root_genre(genre.id).unwrap_or(name);
-      map.insert(genre.id, resolved.to_owned());
-      if map.len() >= MAX_ROOT_GENRES {
-        break;
-      }
-    }
-  }
-  if !map.is_empty() {
-    *root_genres_store().write().unwrap_or_else(|poison| poison.into_inner()) = map;
-  }
-}
-
-pub(crate) fn has_root_genres() -> bool {
-  !root_genres_store().read().unwrap_or_else(|poison| poison.into_inner()).is_empty()
-}
-
 fn parse_u64(value: &Value) -> Option<u64> {
   value.as_u64().or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
 }
 
-/// Resolves genre names from a Qobuz object using canonical English root genre
-/// names (by `genre.path[0]`, falling back to `genre.id`, then cached `roots`)
-/// so localized storefront subgenres retain their canonical top-level family.
-pub(crate) fn genre_names(raw: &Value, roots: &HashMap<u64, String>) -> Vec<String> {
+/// The names a record's genre goes by: its top-level family in English, from
+/// `genre.path[0]` or `genre.id`, then the store's own name for the subgenre.
+/// A family that joins several genres ("Pop/Rock") is left out of a subgenre:
+/// Chilpa would list a Metal album under Pop Rock too. One that is not known
+/// leaves the store's name alone.
+pub(crate) fn genre_names(raw: &Value) -> Vec<String> {
   let leaf = raw
     .pointer("/genre/name")
     .and_then(Value::as_str)
@@ -74,23 +43,17 @@ pub(crate) fn genre_names(raw: &Value, roots: &HashMap<u64, String>) -> Vec<Stri
     .and_then(Value::as_array)
     .and_then(|path| path.iter().find_map(parse_u64))
     .or(id);
-  let root = root_id
-    .and_then(|rid| canonical_root_genre(rid).or_else(|| roots.get(&rid).map(String::as_str)))
-    .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("Music"));
+  let root = root_id.and_then(canonical_root_genre);
   match (root, leaf) {
-    (Some(root), Some(leaf)) if id == root_id || root.eq_ignore_ascii_case(leaf) => {
+    (Some(root), leaf)
+      if id == root_id || leaf.is_none_or(|leaf| root.eq_ignore_ascii_case(leaf)) =>
+    {
       vec![root.to_owned()]
     }
-    (Some(root), Some(leaf)) => vec![root.to_owned(), leaf.to_owned()],
-    (Some(root), None) => vec![root.to_owned()],
-    (None, Some(leaf)) => vec![leaf.to_owned()],
-    (None, None) => Vec::new(),
+    (Some(root), Some(leaf)) if !root.contains('/') => vec![root.to_owned(), leaf.to_owned()],
+    (_, Some(leaf)) => vec![leaf.to_owned()],
+    (_, None) => Vec::new(),
   }
-}
-
-pub(crate) fn genre_names_cached(raw: &Value) -> Vec<String> {
-  let guard = root_genres_store().read().unwrap_or_else(|poison| poison.into_inner());
-  genre_names(raw, &guard)
 }
 
 #[derive(Clone, Copy)]
@@ -221,7 +184,7 @@ impl Card {
     self.set("duration_ms", source.numeric(&["duration"]).map(|seconds| (seconds * 1000.0) as u64));
   }
   fn genre(&mut self, source: Document<'_>) {
-    let names = genre_names_cached(source.0);
+    let names = genre_names(source.0);
     if !names.is_empty() {
       self.set("genre", Some(names.join(", ")));
       self.set("genres", Some(json!(names)));
@@ -422,63 +385,41 @@ pub fn collection(raw: Option<&Value>) -> Vec<Value> {
 mod tests {
   use super::*;
 
-  fn roots() -> HashMap<u64, String> {
-    HashMap::from([(10, "Classical".to_owned()), (80, "Jazz".to_owned())])
+  fn named(id: u64, name: &str, path: &[u64]) -> Vec<String> {
+    genre_names(&json!({"genre": {"id": id, "name": name, "path": path}}))
   }
 
   #[test]
-  fn root_genre_replaces_localized_root_name_without_duplication() {
-    let raw = json!({"genre": {"id": 10, "name": "Klassik", "path": [10]}});
-    assert_eq!(genre_names(&raw, &roots()), vec!["Classical"]);
+  fn a_localized_root_takes_its_english_name() {
+    assert_eq!(named(10, "Klassik", &[10]), ["Classical"]);
+    assert_eq!(named(80, "Jazz", &[80]), ["Jazz"]);
+    assert_eq!(named(91, "Film", &[91]), ["Soundtracks"]);
+    assert_eq!(genre_names(&json!({"genre": {"id": 10, "name": "Klassik"}})), ["Classical"]);
   }
 
   #[test]
-  fn subgenre_keeps_canonical_root_and_localized_leaf() {
-    let symphony = json!({"genre": {"id": 43, "name": "Symphonien", "path": [10, 37, 43]}});
-    assert_eq!(genre_names(&symphony, &roots()), vec!["Classical", "Symphonien"]);
-
-    let instrumental = json!({"genre": {"id": 22, "name": "Instrumentalmusik", "path": [10, 22]}});
-    assert_eq!(genre_names(&instrumental, &roots()), vec!["Classical", "Instrumentalmusik"]);
+  fn a_subgenre_keeps_the_stores_name_after_its_root() {
+    assert_eq!(named(43, "Symphonien", &[10, 37, 43]), ["Classical", "Symphonien"]);
+    assert_eq!(named(22, "Instrumentalmusik", &[10, 22]), ["Classical", "Instrumentalmusik"]);
   }
 
   #[test]
-  fn same_language_root_genre_is_not_duplicated() {
-    let raw = json!({"genre": {"id": 80, "name": "Jazz", "path": [80]}});
-    assert_eq!(genre_names(&raw, &roots()), vec!["Jazz"]);
+  fn a_root_that_joins_several_genres_is_not_added_to_a_subgenre() {
+    assert_eq!(named(119, "Rock", &[112, 119]), ["Rock"]);
+    assert_eq!(named(116, "Metal", &[112, 119, 116]), ["Metal"]);
+    assert_eq!(named(3, "Blues", &[2, 3]), ["Blues"]);
+    assert_eq!(named(112, "Pop/Rock", &[112]), ["Pop/Rock"]);
   }
 
   #[test]
-  fn canonical_root_id_maps_even_when_roots_cache_is_empty() {
-    let root = json!({"genre": {"id": 10, "name": "Klassik", "path": [10]}});
-    assert_eq!(genre_names(&root, &HashMap::new()), vec!["Classical"]);
-
-    let symphony = json!({"genre": {"id": 43, "name": "Symphonien", "path": [10, 37, 43]}});
-    assert_eq!(genre_names(&symphony, &HashMap::new()), vec!["Classical", "Symphonien"]);
-
-    let missing_path = json!({"genre": {"id": 10, "name": "Klassik"}});
-    assert_eq!(genre_names(&missing_path, &HashMap::new()), vec!["Classical"]);
+  fn an_unknown_root_leaves_the_stores_name() {
+    assert_eq!(named(160, "Deutsche Musik", &[160]), ["Deutsche Musik"]);
+    assert_eq!(named(180, "Bolero", &[149, 180]), ["Bolero"]);
   }
 
   #[test]
-  fn unknown_regional_root_id_falls_back_to_roots_or_leaf() {
-    let raw = json!({"genre": {"id": 160, "name": "Deutsche Musik", "path": [160]}});
-    assert_eq!(genre_names(&raw, &HashMap::new()), vec!["Deutsche Musik"]);
-    assert_eq!(
-      genre_names(&raw, &HashMap::from([(160, "German Music".to_owned())])),
-      vec!["German Music"]
-    );
-  }
-
-  #[test]
-  fn missing_path_falls_back_to_genre_id_and_empty_roots_keep_leaf() {
-    let raw = json!({"genre": {"id": 999, "name": "Regional"}});
-    assert_eq!(genre_names(&raw, &HashMap::from([(999, "Cached".to_owned())])), vec!["Cached"]);
-    assert_eq!(genre_names(&raw, &HashMap::new()), vec!["Regional"]);
-  }
-
-  #[test]
-  fn music_root_is_filtered_out() {
-    let raw = json!({"genre": {"id": 1, "name": "Music", "path": [1]}});
-    assert!(genre_names(&raw, &HashMap::from([(1, "Music".to_owned())])).is_empty());
+  fn music_is_no_genre() {
+    assert!(named(1, "Music", &[1]).is_empty());
+    assert!(genre_names(&json!({})).is_empty());
   }
 }
