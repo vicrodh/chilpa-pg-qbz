@@ -122,13 +122,14 @@ impl AccessController {
       account: Default::default(),
       changed: AtomicBool::new(false),
       state: Mutex::new(State::default()),
-      network: reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(19))
-        .build()
-        .expect("loopback transport"),
+      network: qobuz_api::tls::client(|| {
+        reqwest::Client::builder()
+          .no_proxy()
+          .redirect(reqwest::redirect::Policy::none())
+          .connect_timeout(Duration::from_secs(2))
+          .timeout(Duration::from_secs(19))
+      })
+      .expect("loopback transport"),
     }
   }
   pub fn configure(&self, value: Value) {

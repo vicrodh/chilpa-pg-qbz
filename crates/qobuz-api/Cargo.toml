@@ -20,6 +20,7 @@ regex = "1"
 log = "0.4"
 thiserror = "2"
 anyhow = "1"
+webpki-root-certs = "1"
 
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }

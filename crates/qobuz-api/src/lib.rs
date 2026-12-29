@@ -14,6 +14,7 @@ pub mod performers;
 pub mod purchases;
 pub mod retry;
 pub mod signing;
+pub mod tls;
 
 // Re-export main types
 pub use client::QobuzClient;

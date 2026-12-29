@@ -52,12 +52,13 @@ pub struct QobuzClient {
 impl QobuzClient {
   pub fn new() -> Result<Self> {
     Ok(Self {
-      http: Client::builder()
-        .user_agent("Qobuz-Source/1.0")
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?,
+      http: crate::tls::client(|| {
+        Client::builder()
+          .user_agent("Qobuz-Source/1.0")
+          .connect_timeout(std::time::Duration::from_secs(10))
+          .timeout(std::time::Duration::from_secs(30))
+          .redirect(reqwest::redirect::Policy::none())
+      })?,
       credentials: Arc::new(RwLock::new(None)),
       session: Arc::new(RwLock::new(None)),
       locale: Arc::new(RwLock::new("en".into())),

@@ -153,3 +153,28 @@ async fn a_relayed_browser_call_goes_to_the_host_and_its_reply_comes_back() {
   while lines.next_line().await.unwrap().is_some() {}
   service.await.unwrap();
 }
+
+/// openSUSE's certificates are links to a folder the sandbox may not show.
+#[test]
+fn it_answers_where_no_system_certificate_can_be_read() {
+  use std::io::{BufRead, Write};
+  let profile = tempfile::tempdir().unwrap();
+  let empty = tempfile::tempdir().unwrap();
+  let mut plugin = std::process::Command::new(env!("CARGO_BIN_EXE_plugin"))
+    .env_remove("SSL_CERT_FILE")
+    .envs([("SSL_CERT_DIR", empty.path())])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+  let request = json!({"id":1,"method":"initialize","params":{
+    "data_dir":profile.path(),"cache_dir":profile.path(),"network":{"enabled":false}}});
+  let mut input = plugin.stdin.take().unwrap();
+  writeln!(input, "{request}").unwrap();
+  let mut answer = String::new();
+  std::io::BufReader::new(plugin.stdout.take().unwrap()).read_line(&mut answer).unwrap();
+  drop(input);
+  assert!(plugin.wait().unwrap().success());
+  let answer: Value = serde_json::from_str(&answer).expect("an answer to initialize");
+  assert_eq!(answer["result"]["protocol"], 1);
+}
