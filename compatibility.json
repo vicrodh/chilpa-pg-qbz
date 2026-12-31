@@ -1076,5 +1076,24 @@
       "Sign-in and playback were not repeated on macOS and Windows.",
       "With Chilpa minimized for more than ten minutes during a sign-in, the settings can stay on Waiting for Firefox. Refresh settings reads the result; Cancel asks to sign in again."
     ]
+  },
+  "release_0_1_11": {
+    "source_tree": "d365693dd34820e8eef9f6e1d7106718429c883c",
+    "changes": [
+      "Root genres are named in English from their Qobuz ID, without an extra request, so an account in another language finds its albums under Chilpa's genres (#8).",
+      "A root that joins several genres, such as Pop/Rock, stays out of its subgenres: Rock and Metal albums are no longer listed under it as well.",
+      "The plugin starts where the system certificates cannot be read, as on openSUSE with Chilpa 0.1.6, using Mozilla's roots (vicrodh/chilpa#122).",
+      "The process ends when serving fails, instead of waiting until Chilpa reports a timeout."
+    ],
+    "checks": [
+      "Owner smoke on Linux x86_64 with the test package of the same version (ZIP ecc081d2…, the 0.1.10 package with only the plugin executable rebuilt), installed in the owner's profile and used from December 28 to 30.",
+      "Rust tests: 343 passed.",
+      "With no readable certificate folder the new executable answers initialize; 0.1.10 hangs."
+    ],
+    "pending": [
+      "Not tried on openSUSE itself, nor with an account in another language.",
+      "Genre ID 59 was not checked against Qobuz.",
+      "Sign-in and playback were not repeated on macOS and Windows."
+    ]
   }
 }
